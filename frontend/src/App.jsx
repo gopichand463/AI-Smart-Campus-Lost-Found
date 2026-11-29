@@ -1225,54 +1225,58 @@ function App() {
   }, [failedUploads]);
 
   // Load shared Lost & Found items (with NFR-29 privacy headers) & system settings
+  const refreshItemsFromServer = useCallback(async () => {
+    try {
+      const headers = {};
+      if (currentUser?.email) headers['X-User-Email'] = currentUser.email;
+      if (currentUser?.role) headers['X-User-Role'] = currentUser.role;
+
+      const [itemsRes, settingsRes] = await Promise.all([
+        fetch(`${API_BASE}/api/items`, { headers }),
+        fetch(`${API_BASE}/api/settings`),
+      ]);
+
+      if (itemsRes.ok) {
+        const data = await itemsRes.json();
+        if (data && Array.isArray(data.items) && data.items.length > 0) {
+          const hydrated = data.items.map((item) => {
+            const forecast = computeRecoveryPrediction(item);
+            return {
+              ...item,
+              userUploadedPhoto: resolveMediaUrl(item.userUploadedPhoto),
+              predictedTurnaround: item.predictedTurnaround || forecast.window,
+              avgFoundDays: item.avgFoundDays || forecast.avgDays,
+              targetDate: item.targetDate || forecast.targetDate,
+              historicalBenchmark: item.historicalBenchmark || forecast.historicalBenchmark,
+              confidence: item.confidence || forecast.likelihood,
+            };
+          });
+          setItems(hydrated);
+        }
+      }
+
+      if (settingsRes.ok) {
+        const sData = await settingsRes.json();
+        if (sData?.settings) {
+          setSimilarityThreshold(sData.settings.minSimilarityPercent || 65);
+          setRetentionDays(sData.settings.retentionDays || 90);
+        }
+      }
+    } catch (err) {
+      // Offline fallback keeps cached items
+    }
+  }, [currentUser]);
+
   useEffect(() => {
-    let isMounted = true;
-    const fetchSharedItemsAndSettings = async () => {
-      try {
-        const headers = {};
-        if (currentUser?.email) headers['X-User-Email'] = currentUser.email;
-        if (currentUser?.role) headers['X-User-Role'] = currentUser.role;
-
-        const [itemsRes, settingsRes] = await Promise.all([
-          fetch(`${API_BASE}/api/items`, { headers }),
-          fetch(`${API_BASE}/api/settings`),
-        ]);
-
-        if (itemsRes.ok) {
-          const data = await itemsRes.json();
-          if (isMounted && data && Array.isArray(data.items) && data.items.length > 0) {
-            const hydrated = data.items.map((item) => {
-              const forecast = computeRecoveryPrediction(item);
-              return {
-                ...item,
-                userUploadedPhoto: resolveMediaUrl(item.userUploadedPhoto),
-                predictedTurnaround: item.predictedTurnaround || forecast.window,
-                avgFoundDays: item.avgFoundDays || forecast.avgDays,
-                targetDate: item.targetDate || forecast.targetDate,
-                historicalBenchmark: item.historicalBenchmark || forecast.historicalBenchmark,
-                confidence: item.confidence || forecast.likelihood,
-              };
-            });
-            setItems(hydrated);
-          }
-        }
-
-        if (settingsRes.ok) {
-          const sData = await settingsRes.json();
-          if (isMounted && sData?.settings) {
-            setSimilarityThreshold(sData.settings.minSimilarityPercent || 65);
-            setRetentionDays(sData.settings.retentionDays || 90);
-          }
-        }
-      } catch (err) {
-        // Offline fallback keeps cached items
+    refreshItemsFromServer();
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        refreshItemsFromServer();
       }
     };
-    fetchSharedItemsAndSettings();
-    return () => {
-      isMounted = false;
-    };
-  }, [currentUser]);
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => document.removeEventListener('visibilitychange', handleVisibility);
+  }, [refreshItemsFromServer]);
 
   const fetchAuditLogs = useCallback(async () => {
     setLoadingAuditLogs(true);
@@ -1413,14 +1417,71 @@ function App() {
   };
 
   // Handle photo file selection from either Browse Files or Camera Capture
+  // Automatically compresses large smartphone camera images (4-12 MB -> ~150 KB) for fast reliable upload
   const handleSelectedPhotoFile = useCallback((file) => {
     if (!file) return;
-    setUploadedPhoto(file);
-    const reader = new FileReader();
-    reader.onloadend = () => {
-      setUploadedPhotoPreview(reader.result);
+
+    const finishWithFile = (finalFile) => {
+      setUploadedPhoto(finalFile);
+      const reader = new FileReader();
+      reader.onloadend = () => {
+        setUploadedPhotoPreview(reader.result);
+      };
+      reader.readAsDataURL(finalFile);
     };
-    reader.readAsDataURL(file);
+
+    if (!file.type || !file.type.startsWith('image/')) {
+      finishWithFile(file);
+      return;
+    }
+
+    const objectUrl = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const MAX_DIM = 1280;
+        let { width, height } = img;
+        const needsResize = width > MAX_DIM || height > MAX_DIM || file.size > 600 * 1024;
+        if (!needsResize) {
+          URL.revokeObjectURL(objectUrl);
+          finishWithFile(file);
+          return;
+        }
+        if (width >= height && width > MAX_DIM) {
+          height = Math.round((height * MAX_DIM) / width);
+          width = MAX_DIM;
+        } else if (height > MAX_DIM) {
+          width = Math.round((width * MAX_DIM) / height);
+          height = MAX_DIM;
+        }
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(img, 0, 0, width, height);
+        canvas.toBlob(
+          (blob) => {
+            URL.revokeObjectURL(objectUrl);
+            if (!blob || blob.size >= file.size) {
+              finishWithFile(file);
+              return;
+            }
+            const cleanName = (file.name || 'photo.jpg').replace(/\.[^.]+$/, '') + '.jpg';
+            finishWithFile(new File([blob], cleanName, { type: 'image/jpeg' }));
+          },
+          'image/jpeg',
+          0.84
+        );
+      } catch (e) {
+        URL.revokeObjectURL(objectUrl);
+        finishWithFile(file);
+      }
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(objectUrl);
+      finishWithFile(file);
+    };
+    img.src = objectUrl;
   }, []);
 
   const stopCameraStream = useCallback(() => {
@@ -1674,6 +1735,10 @@ function App() {
 
       const saveRes = await fetch(`${API_BASE}/api/items`, {
         method: 'POST',
+        headers: {
+          ...(currentUser?.email ? { 'X-User-Email': currentUser.email } : {}),
+          ...(currentUser?.role ? { 'X-User-Role': currentUser.role } : {}),
+        },
         body: formData,
       });
       if (!saveRes.ok) {
@@ -1708,33 +1773,17 @@ function App() {
       ]);
     }
 
-    // NFR-27: Multimodal matching with automatic NLP Text Fallback if image matching fails
-    if (uploadedPhoto) {
-      try {
-        const body = new FormData();
-        body.append('file', uploadedPhoto);
-        const matchRes = await fetch(
-          `${API_BASE}/api/match-image?top_k=3&category=${encodeURIComponent(reportForm.category)}&description=${encodeURIComponent(reportForm.description || reportForm.itemName)}`,
-          {
-            method: 'POST',
-            body,
-          }
-        );
-        if (!matchRes.ok) {
-          throw new Error('Image model unavailable');
-        }
-      } catch (err) {
-        // Automatic fallback to text matching endpoint (TF-IDF + Word2Vec)
-        fetch(`${API_BASE}/api/match-text`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            description: `${reportForm.itemName} ${reportForm.description || ''}`.trim(),
-            category: reportForm.category,
-            top_k: 3,
-          }),
-        }).catch(() => {});
-      }
+    // Run lightweight text pre-match log without re-uploading large binary image
+    if (!uploadSucceeded && uploadedPhoto) {
+      fetch(`${API_BASE}/api/match-text`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          description: `${reportForm.itemName} ${reportForm.description || ''}`.trim(),
+          category: reportForm.category,
+          top_k: 3,
+        }),
+      }).catch(() => {});
     }
 
     setItems((prev) => [savedItem, ...prev]);
@@ -2022,6 +2071,14 @@ function App() {
         it.recoveryStatus !== 'Recovered' &&
         (it.reportedBy?.toLowerCase() === curEmail ||
           (!it.reportedBy && (it.title.toLowerCase().includes('charger') || it.title.toLowerCase().includes('asus'))))
+    );
+  }, [items, currentUser]);
+
+  const currentUserSubmittedItems = useMemo(() => {
+    if (!currentUser?.email) return [];
+    const curEmail = currentUser.email.toLowerCase();
+    return items.filter(
+      (it) => !it.isContactMasked && (it.reportedBy || '').toLowerCase() === curEmail
     );
   }, [items, currentUser]);
 
@@ -3492,7 +3549,7 @@ function App() {
 
                 {/* Claims Filter Pills + NFR-24 / NFR-30 Operator Controls Toggle */}
                 <div className="flex flex-wrap items-center justify-between gap-3 pt-1 border-b border-[#EDEAE2] pb-3">
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <button
                       onClick={() => setClaimsFilter('all')}
                       className={`text-xs font-semibold px-3.5 py-1.5 rounded-full transition-colors ${claimsFilter === 'all'
@@ -3509,34 +3566,122 @@ function App() {
                         : 'bg-white text-[#6C726D] border border-[#EDEAE2] hover:text-[#1A1D1B]'
                         }`}
                     >
-                      <span>My reports only</span>
-                      {userDirectMatches.length > 0 && (
+                      <span>My reports &amp; matches</span>
+                      {(currentUserSubmittedItems.length > 0 || userDirectMatches.length > 0) && (
                         <span className="bg-[#C24136] text-white text-[10px] font-bold px-1.5 py-0.2 rounded-full">
-                          {userDirectMatches.length}
+                          {currentUserSubmittedItems.length + userDirectMatches.length}
                         </span>
                       )}
                     </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        refreshItemsFromServer();
+                        showToast('Synced latest reports from server.');
+                      }}
+                      className="text-xs font-medium px-3 py-1.5 rounded-full bg-white text-[#2E5F46] border border-[#D5E8DB] hover:bg-[#E1EFE6] transition-colors flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      <span>Sync</span>
+                    </button>
                   </div>
 
-                  <button
-                    onClick={() => {
-                      const next = !showOperatorControls;
-                      setShowOperatorControls(next);
-                      if (next) fetchAuditLogs();
-                    }}
-                    className={`text-xs font-medium px-3.5 py-1.5 rounded-full border transition-all flex items-center gap-1.5 cursor-pointer ${
-                      showOperatorControls
-                        ? 'bg-[#1E3A2F] text-white border-[#1E3A2F]'
-                        : 'bg-white text-[#4A4E4B] border-[#EDEAE2] hover:border-[#1E3A2F]'
-                    }`}
-                  >
-                    <SlidersHorizontal className="w-3.5 h-3.5" />
-                    <span>Threshold ({similarityThreshold}%) &amp; Audit Trail</span>
-                  </button>
+                  {isOperator && (
+                    <button
+                      onClick={() => {
+                        const next = !showOperatorControls;
+                        setShowOperatorControls(next);
+                        if (next) fetchAuditLogs();
+                      }}
+                      className={`text-xs font-medium px-3.5 py-1.5 rounded-full border transition-all flex items-center gap-1.5 cursor-pointer ${
+                        showOperatorControls
+                          ? 'bg-[#1E3A2F] text-white border-[#1E3A2F]'
+                          : 'bg-white text-[#4A4E4B] border-[#EDEAE2] hover:border-[#1E3A2F]'
+                      }`}
+                    >
+                      <SlidersHorizontal className="w-3.5 h-3.5" />
+                      <span>Threshold ({similarityThreshold}%) &amp; Audit Trail</span>
+                    </button>
+                  )}
                 </div>
 
+                {/* Your Submitted Reports (Shows all Lost & Found reports you posted across phone/laptop, even before matching) */}
+                {currentUser && claimsFilter === 'my' && (
+                  <div className="bg-white rounded-2xl p-4 sm:p-5 border border-[#EDEAE2] shadow-xs space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h3 className="font-serif font-bold text-lg text-[#1A1D1B]">
+                          Your Submitted Reports ({currentUserSubmittedItems.length})
+                        </h3>
+                        <p className="text-xs text-[#6C726D]">
+                          All Lost and Found items submitted from <span className="font-mono font-semibold text-[#2E5F46]">{currentUser.email}</span> across phone &amp; laptop.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setActiveTab('report')}
+                        className="text-xs font-semibold text-[#1E3A2F] bg-[#E1EFE6] hover:bg-[#D5E8DB] px-3 py-1.5 rounded-full transition-colors cursor-pointer"
+                      >
+                        + Post new report
+                      </button>
+                    </div>
+
+                    {currentUserSubmittedItems.length === 0 ? (
+                      <div className="bg-[#FAF9F5] border border-[#EDEAE2] rounded-xl p-4 text-xs text-[#6C726D]">
+                        You have not submitted any Lost or Found reports on this account yet.
+                      </div>
+                    ) : (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                        {currentUserSubmittedItems.map((myItem) => {
+                          const matchCount = userDirectMatches.filter(
+                            (m) => m.lostItem?.id === myItem.id || m.foundItem?.id === myItem.id
+                          ).length;
+                          return (
+                            <div
+                              key={myItem.id}
+                              onClick={() => setSelectedItemModal(myItem)}
+                              className="bg-[#FAF9F5] hover:bg-white rounded-xl p-3.5 border border-[#EDEAE2] hover:border-[#1E3A2F]/40 transition-all cursor-pointer flex items-center gap-3"
+                            >
+                              {renderItemThumbnail(myItem, 'sm')}
+                              <div className="min-w-0 flex-1 space-y-1">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span
+                                    className={`text-[10px] font-bold uppercase px-2 py-0.5 rounded ${
+                                      myItem.reportType === 'Found'
+                                        ? 'bg-[#E1EFE6] text-[#2E5F46]'
+                                        : 'bg-[#FCEAE6] text-[#C24136]'
+                                    }`}
+                                  >
+                                    {myItem.reportType}
+                                  </span>
+                                  <span className="text-[10px] font-semibold px-2 py-0.5 rounded bg-white border border-[#EDEAE2] text-[#1A1D1B]">
+                                    {myItem.recoveryStatus}
+                                  </span>
+                                </div>
+                                <h4 className="font-serif font-bold text-sm text-[#1A1D1B] truncate">
+                                  {myItem.title}
+                                </h4>
+                                <p className="text-[11px] text-[#6C726D] truncate">
+                                  {myItem.location} · {myItem.id}
+                                </p>
+                                <span className="text-[10.5px] font-medium text-[#2E5F46] block">
+                                  {myItem.recoveryStatus === 'Recovered'
+                                    ? 'Verified & Received ✓'
+                                    : matchCount > 0
+                                      ? `${matchCount} AI match pair${matchCount > 1 ? 's' : ''} below`
+                                      : 'Saved in cloud · Waiting for match'}
+                                </span>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 {/* Collapsible NFR-24 Threshold, NFR-28 Retention & NFR-30 Audit Trail Panel */}
-                {showOperatorControls && (
+                {isOperator && showOperatorControls && (
                   <div className="bg-white rounded-2xl p-5 border border-[#EDEAE2] shadow-xs space-y-5 animate-in fade-in">
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
                       {/* NFR-24: Similarity Threshold Config */}
@@ -3742,7 +3887,7 @@ function App() {
                       </h3>
                       <p className="text-xs text-[#6C726D] max-w-md mx-auto leading-relaxed">
                         {claimsFilter === 'my'
-                          ? 'No matching found items detected on campus for your reported belongings right now. Our AI engine continuously monitors all incoming campus submissions.'
+                          ? 'No AI match pairs detected yet for your submitted reports shown above. When a matching Lost or Found report is submitted on campus, it will appear here automatically.'
                           : 'No candidate pairs detected right now in the campus database. New reports are automatically paired in real time.'}
                       </p>
                     </div>

@@ -240,8 +240,16 @@ def _get_conn() -> _CompatConn:
             raise RuntimeError(
                 "DATABASE_URL is set for PostgreSQL/Neon, but `psycopg` is not installed. Add `psycopg[binary]`."
             )
-        pg_conn = psycopg.connect(DATABASE_URL, row_factory=dict_row, connect_timeout=15)
-        return _CompatConn(pg_conn, is_postgres=True)
+        last_err = None
+        for attempt in range(2):
+            try:
+                pg_conn = psycopg.connect(DATABASE_URL, row_factory=dict_row, connect_timeout=15)
+                return _CompatConn(pg_conn, is_postgres=True)
+            except psycopg.OperationalError as err:
+                last_err = err
+                if attempt == 0:
+                    time.sleep(0.5)
+        raise last_err
 
     os.makedirs(DATABASE_DIR, exist_ok=True)
     conn = sqlite3.connect(DB_PATH, timeout=15)

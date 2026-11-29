@@ -1832,8 +1832,8 @@ function App() {
         )
       );
 
-      // Claimed/recovered items should remain visible ONLY in the Lost owner's My Claims
-      if (lostRecovered && !isUserLost) {
+      // Claimed/recovered items should remain visible ONLY in the Lost owner's My Claims (and Operator Console)
+      if (lostRecovered && !isUserLost && !isOperator) {
         return;
       }
 
@@ -1843,9 +1843,9 @@ function App() {
         const foundRecovered = found.recoveryStatus === 'Recovered';
         const pk = `${lost.id}__${found.id}`;
 
-        // Active pairs require both Pending/unrecovered; claimed history requires both Recovered & owner match
+        // Active pairs require both Pending/unrecovered; claimed history requires both Recovered & owner/operator access
         if (lostRecovered || foundRecovered) {
-          if (!(lostRecovered && foundRecovered && isUserLost)) {
+          if (!(lostRecovered && foundRecovered && (isUserLost || isOperator))) {
             return;
           }
           // If this lost ID has an explicit claimed pair recorded, only show that exact matched found item
@@ -1981,7 +1981,19 @@ function App() {
       });
     }
 
-    const allMatches = [...calculated, ...benchmarkCards];
+    const hydratedBenchmarks = benchmarkCards
+      .map((bm) => {
+        const pk = `${bm.lostItem.id}__${bm.foundItem.id}`;
+        const claimRec = claimedMatchPairs[pk] || null;
+        return {
+          ...bm,
+          isRecoveredClaim: Boolean(claimRec),
+          claimRecord: claimRec,
+        };
+      })
+      .filter((bm) => !bm.isRecoveredClaim || isOperator);
+
+    const allMatches = [...calculated, ...hydratedBenchmarks];
 
     // Direct user matches first, then highest score
     allMatches.sort((a, b) => {
@@ -1991,7 +2003,7 @@ function App() {
     });
 
     return allMatches;
-  }, [items, currentUser, similarityThreshold, visualPairScores, claimedMatchPairs]);
+  }, [items, currentUser, isOperator, similarityThreshold, visualPairScores, claimedMatchPairs]);
 
   const userDirectMatches = useMemo(() => {
     return dynamicMatches.filter((m) => m.isDirectUserMatch);
@@ -3853,13 +3865,28 @@ function App() {
                         </div>
 
                         {match.isRecoveredClaim ? (
-                          <div className="w-full bg-[#E1EFE6] border border-[#B8DBC5] text-[#1E3A2F] text-xs font-semibold py-2.5 px-3 rounded-xl flex items-center justify-center gap-1.5 text-center">
-                            <CheckCircle2 className="w-4 h-4 text-[#2E5F46] shrink-0" />
-                            <span>
-                              Item Received &amp; Verified{match.claimRecord?.claimCode ? ` (${match.claimRecord.claimCode})` : ''} · Saved in My Claims Only
+                          <div className="w-full bg-[#E1EFE6] border border-[#B8DBC5] text-[#1E3A2F] text-xs font-semibold py-2.5 px-3 rounded-xl flex flex-wrap items-center justify-between gap-2 text-center">
+                            <span className="flex items-center justify-center gap-1.5 flex-1">
+                              <CheckCircle2 className="w-4 h-4 text-[#2E5F46] shrink-0" />
+                              <span>
+                                Item Received &amp; Verified{match.claimRecord?.claimCode ? ` (${match.claimRecord.claimCode})` : ''} · Saved in My Claims Only
+                              </span>
                             </span>
+                            {isOperator && (
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  if (match.lostItem?.id) await persistItemRecoveryStatus(match.lostItem.id, { recoveryStatus: 'Pending' });
+                                  if (match.foundItem?.id) await persistItemRecoveryStatus(match.foundItem.id, { recoveryStatus: 'Pending' });
+                                  showToast(`Operator reopened match ${match.id} to Pending.`);
+                                }}
+                                className="text-[11px] bg-white border border-[#B8DBC5] text-[#1E3A2F] hover:bg-[#FAF9F5] px-2.5 py-1 rounded-lg font-semibold cursor-pointer"
+                              >
+                                Reopen
+                              </button>
+                            )}
                           </div>
-                        ) : match.userSide === 'lost' ? (
+                        ) : (match.userSide === 'lost' || isOperator) ? (
                           <button
                             onClick={() => setActiveClaimModal(match)}
                             className="w-full bg-[#1E3A2F] hover:bg-[#162C23] text-white text-xs font-medium py-2.5 px-3 rounded-xl transition-colors shadow-xs flex items-center justify-center gap-1.5 cursor-pointer"

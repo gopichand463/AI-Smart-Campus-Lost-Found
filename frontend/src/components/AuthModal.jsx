@@ -5,12 +5,14 @@ import {
 } from 'lucide-react';
 
 const API_BASE =
-  typeof window !== 'undefined' &&
-  window.location.hostname &&
-  window.location.hostname !== 'localhost' &&
-  window.location.hostname !== '127.0.0.1'
-    ? `http://${window.location.hostname}:8000`
-    : 'http://127.0.0.1:8000';
+  typeof window !== 'undefined' && window.location.port === '5173'
+    ? ''
+    : typeof window !== 'undefined' &&
+      window.location.hostname &&
+      window.location.hostname !== 'localhost' &&
+      window.location.hostname !== '127.0.0.1'
+      ? `http://${window.location.hostname}:8000`
+      : 'http://127.0.0.1:8000';
 
 export function validateGlaEmail(email) {
   if (!email || !email.trim()) {
@@ -232,8 +234,8 @@ export default function AuthModal({ isOpen, onClose, onLoginSuccess, showToast, 
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
-      <div className="bg-[#FFFFFF] rounded-3xl max-w-lg w-full p-7 sm:p-9 border border-[#EDEAE2] shadow-2xl space-y-6 animate-in fade-in zoom-in-95 duration-150 my-6">
+    <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-start sm:items-center justify-center p-4 overflow-y-auto">
+      <div className="bg-[#FFFFFF] rounded-3xl max-w-lg w-full p-5 sm:p-8 border border-[#EDEAE2] shadow-2xl space-y-5 sm:space-y-6 animate-in fade-in zoom-in-95 duration-150 my-4 sm:my-6">
         {/* Top Header: Brand Crest & Close Button */}
         <div className="flex items-start justify-between border-b border-[#F0EDE6] pb-4">
           <div className="space-y-1">

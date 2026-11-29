@@ -460,7 +460,8 @@ async def get_items(request):
     Only the reporting owner or Proctor Office Operator sees unmasked personal emails/names.
     """
     try:
-        base_url = str(request.base_url).rstrip("/")
+        # Use relative /api/uploads/... URLs so Vite proxy (LAN phones & localhost) and external origins both work cleanly
+        base_url = ""
         viewer_email = request.headers.get("x-user-email") or request.query_params.get("viewer_email")
         viewer_role = request.headers.get("x-user-role") or request.query_params.get("viewer_role")
         items = list_items(base_url=base_url, viewer_email=viewer_email, viewer_role=viewer_role)
@@ -476,7 +477,7 @@ async def post_item(request):
     """
     global candidate_matrix, candidate_metadata
     try:
-        base_url = str(request.base_url).rstrip("/")
+        base_url = ""
         content_type = request.headers.get("content-type", "")
 
         image_bytes = None
@@ -546,7 +547,7 @@ async def patch_item(request):
 
         actor_email = request.headers.get("x-user-email") or data.get("actorEmail") or "operator@gla.ac.in"
         actor_role = request.headers.get("x-user-role") or data.get("actorRole") or "Proctor Office Operator"
-        base_url = str(request.base_url).rstrip("/")
+        base_url = ""
         updated = update_item_status(
             item_id,
             status,

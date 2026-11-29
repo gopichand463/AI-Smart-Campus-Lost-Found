@@ -142,12 +142,22 @@ export function ChargerVector({ className = "w-full h-full" }) {
 }
 
 const API_BASE =
-  typeof window !== 'undefined' &&
-  window.location.hostname &&
-  window.location.hostname !== 'localhost' &&
-  window.location.hostname !== '127.0.0.1'
-    ? `http://${window.location.hostname}:8000`
-    : 'http://127.0.0.1:8000';
+  typeof window !== 'undefined' && window.location.port === '5173'
+    ? ''
+    : typeof window !== 'undefined' &&
+      window.location.hostname &&
+      window.location.hostname !== 'localhost' &&
+      window.location.hostname !== '127.0.0.1'
+      ? `http://${window.location.hostname}:8000`
+      : 'http://127.0.0.1:8000';
+
+const resolveMediaUrl = (url) => {
+  if (!url || typeof url !== 'string') return null;
+  if (url.startsWith('blob:')) return null;
+  const normalized = url.replace(/^https?:\/\/(localhost|127\.0\.0\.1):8000(?=\/api\/)/i, '');
+  if (normalized.startsWith('/api/')) return `${API_BASE}${normalized}`;
+  return normalized;
+};
 
 // ============================================================================
 // INITIAL REPOSITORY DATA (Exact Match with Image 2 Items)
@@ -750,9 +760,9 @@ function App() {
               bg = '#E5E8DF';
             }
 
-            // Remove dead/expired blob: URLs so broken image icons never appear
-            let photo = item.userUploadedPhoto;
-            if (photo && typeof photo === 'string' && (photo.startsWith('blob:') || photo.length < 15)) {
+            // Normalize relative/proxied URLs and remove dead/expired blob: URLs
+            let photo = resolveMediaUrl(item.userUploadedPhoto);
+            if (photo && typeof photo === 'string' && photo.length < 15) {
               photo = null;
             }
 
@@ -797,6 +807,13 @@ function App() {
   const [reportForm, setReportForm] = useState(EMPTY_REPORT_FORM);
   const [uploadedPhoto, setUploadedPhoto] = useState(null);
   const [uploadedPhotoPreview, setUploadedPhotoPreview] = useState(null);
+  const [showCameraModal, setShowCameraModal] = useState(false);
+  const [cameraError, setCameraError] = useState('');
+  const [cameraFacingMode, setCameraFacingMode] = useState('environment');
+  const fileInputRef = useRef(null);
+  const cameraInputRef = useRef(null);
+  const videoRef = useRef(null);
+  const cameraStreamRef = useRef(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [toastMessage, setToastMessage] = useState(null);
 
@@ -1124,6 +1141,7 @@ function App() {
               const forecast = computeRecoveryPrediction(item);
               return {
                 ...item,
+                userUploadedPhoto: resolveMediaUrl(item.userUploadedPhoto),
                 predictedTurnaround: item.predictedTurnaround || forecast.window,
                 avgFoundDays: item.avgFoundDays || forecast.avgDays,
                 targetDate: item.targetDate || forecast.targetDate,
@@ -1290,6 +1308,107 @@ function App() {
     setTimeout(() => setToastMessage(null), 3800);
   };
 
+  // Handle photo file selection from either Browse Files or Camera Capture
+  const handleSelectedPhotoFile = useCallback((file) => {
+    if (!file) return;
+    setUploadedPhoto(file);
+    const reader = new FileReader();
+    reader.onloadend = () => {
+      setUploadedPhotoPreview(reader.result);
+    };
+    reader.readAsDataURL(file);
+  }, []);
+
+  const stopCameraStream = useCallback(() => {
+    if (cameraStreamRef.current) {
+      cameraStreamRef.current.getTracks().forEach((track) => track.stop());
+      cameraStreamRef.current = null;
+    }
+    if (videoRef.current) {
+      videoRef.current.srcObject = null;
+    }
+    setShowCameraModal(false);
+    setCameraError('');
+  }, []);
+
+  const startLiveCamera = useCallback(async (preferredFacing = 'environment') => {
+    setCameraError('');
+    if (cameraStreamRef.current) {
+      cameraStreamRef.current.getTracks().forEach((track) => track.stop());
+      cameraStreamRef.current = null;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: { ideal: preferredFacing } },
+        audio: false,
+      });
+      cameraStreamRef.current = stream;
+      setShowCameraModal(true);
+      setTimeout(() => {
+        if (videoRef.current) {
+          videoRef.current.srcObject = stream;
+          videoRef.current.play().catch(() => {});
+        }
+      }, 60);
+    } catch (err) {
+      setShowCameraModal(true);
+      setCameraError(
+        'Live browser camera unavailable here. You can still use "Use Device Camera / Picker" below or browse files.'
+      );
+    }
+  }, []);
+
+  const handleOpenCameraClick = useCallback(() => {
+    const isTouchOrMobile =
+      typeof window !== 'undefined' &&
+      (/Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent) ||
+        window.matchMedia?.('(pointer: coarse)')?.matches);
+    const hasWebRTC =
+      typeof navigator !== 'undefined' &&
+      Boolean(navigator.mediaDevices && navigator.mediaDevices.getUserMedia);
+
+    // Smartphones (and insecure HTTP LAN contexts) use native camera capture directly
+    if (isTouchOrMobile || !hasWebRTC) {
+      cameraInputRef.current?.click();
+      return;
+    }
+    startLiveCamera(cameraFacingMode);
+  }, [cameraFacingMode, startLiveCamera]);
+
+  const handleCaptureSnapshot = useCallback(() => {
+    const video = videoRef.current;
+    if (!video || !video.videoWidth || !video.videoHeight) {
+      setCameraError('Camera stream not ready yet. Please wait a moment and try again.');
+      return;
+    }
+    const canvas = document.createElement('canvas');
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+    const ctx = canvas.getContext('2d');
+    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+    canvas.toBlob(
+      (blob) => {
+        if (!blob) return;
+        const file = new File([blob], `camera_capture_${Date.now()}.jpg`, {
+          type: 'image/jpeg',
+        });
+        handleSelectedPhotoFile(file);
+        stopCameraStream();
+        showToast('Photo captured from camera.');
+      },
+      'image/jpeg',
+      0.9
+    );
+  }, [handleSelectedPhotoFile, stopCameraStream]);
+
+  useEffect(() => {
+    return () => {
+      if (cameraStreamRef.current) {
+        cameraStreamRef.current.getTracks().forEach((track) => track.stop());
+      }
+    };
+  }, []);
+
   // Helper to render vector illustration by iconType
   const renderVector = (iconType) => {
     switch (iconType) {
@@ -1454,7 +1573,10 @@ function App() {
       }
       const saveData = await saveRes.json();
       if (saveData && saveData.item) {
-        savedItem = saveData.item;
+        savedItem = {
+          ...saveData.item,
+          userUploadedPhoto: resolveMediaUrl(saveData.item.userUploadedPhoto) || uploadedPhotoPreview || null,
+        };
         uploadSucceeded = true;
       }
     } catch (err) {
@@ -1843,11 +1965,11 @@ function App() {
           1. TOPMOST BAR (Image 2 & 3)
           ===================================================================== */}
       <div className="bg-[#101211] text-[#9CA3AF] text-xs py-2 px-4 sm:px-8 border-b border-[#222]">
-        <div className="max-w-7xl mx-auto flex items-center justify-between">
+        <div className="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5">
           <div className="font-medium text-[#E5E7EB]">
             GLA University · Lost &amp; Found Office
           </div>
-          <div className="flex items-center gap-4 text-[11.5px]">
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] sm:text-[11.5px]">
             <a
               href="#help"
               onClick={(e) => {
@@ -1910,7 +2032,7 @@ function App() {
           2. MAIN NAVIGATION (Findly Logo + Links + Sign In Button)
           ===================================================================== */}
       <header className="bg-[#F6F4EE] border-b border-[#EDEAE2] sticky top-0 z-40 backdrop-blur-xs bg-[#F6F4EE]/95">
-        <div className="max-w-7xl mx-auto px-4 sm:px-8 h-20 flex items-center justify-between">
+        <div className="max-w-7xl mx-auto px-4 sm:px-8 min-h-[64px] sm:h-20 py-2.5 sm:py-0 flex items-center justify-between gap-2">
           {/* Left Brand: Search Icon + Findly */}
           <button
             onClick={() => {
@@ -2035,16 +2157,16 @@ function App() {
                     setAuthModalMode('register');
                     setShowSignInModal(true);
                   }}
-                  className="text-xs font-semibold text-[#1E3A2F] bg-[#E1EFE6] hover:bg-[#D5E8DB] px-3 sm:px-4 py-2 rounded-full transition-all duration-300 ease-out hover:-translate-y-0.5 hover:shadow-sm cursor-pointer"
+                  className="text-xs font-semibold text-[#1E3A2F] bg-[#E1EFE6] hover:bg-[#D5E8DB] px-3 sm:px-4 py-1.5 sm:py-2 rounded-full transition-all duration-300 ease-out hover:-translate-y-0.5 hover:shadow-sm cursor-pointer whitespace-nowrap"
                 >
-                  Register (@gla.ac.in)
+                  Register <span className="hidden sm:inline">(@gla.ac.in)</span>
                 </button>
                 <button
                   onClick={() => {
                     setAuthModalMode('signin');
                     setShowSignInModal(true);
                   }}
-                  className="bg-[#1E3A2F] hover:bg-[#162C23] text-white text-xs sm:text-sm font-medium px-5 sm:px-6 py-2 rounded-full transition-all duration-300 ease-out hover:-translate-y-0.5 hover:shadow-md shadow-sm cursor-pointer"
+                  className="bg-[#1E3A2F] hover:bg-[#162C23] text-white text-xs sm:text-sm font-medium px-4 sm:px-6 py-1.5 sm:py-2 rounded-full transition-all duration-300 ease-out hover:-translate-y-0.5 hover:shadow-md shadow-sm cursor-pointer whitespace-nowrap"
                 >
                   Sign in
                 </button>
@@ -2052,6 +2174,39 @@ function App() {
             )}
           </div>
         </div>
+
+        {/* Mobile Quick Navigation Strip (Visible below md when signed in) */}
+        {currentUser && (
+          <nav className="md:hidden border-t border-[#EDEAE2]/80 bg-[#FAF9F5]/95 px-4 py-2 flex items-center gap-2 overflow-x-auto">
+            {[
+              { id: 'home', label: 'Home' },
+              { id: 'browse', label: 'Browse' },
+              { id: 'report', label: 'Report item' },
+              { id: 'analytics', label: 'Data visuals' },
+              { id: 'claims', label: 'My claims', badge: userDirectMatches.length },
+            ].map((navItem) => {
+              const isActive = activeTab === navItem.id;
+              return (
+                <button
+                  key={navItem.id}
+                  onClick={() => setActiveTab(navItem.id)}
+                  className={`whitespace-nowrap shrink-0 px-3 py-1.5 rounded-full text-xs transition-colors flex items-center gap-1.5 ${
+                    isActive
+                      ? 'bg-[#1E3A2F] text-white font-semibold shadow-2xs'
+                      : 'bg-white border border-[#EDEAE2] text-[#4A4E4B] font-medium'
+                  }`}
+                >
+                  <span>{navItem.label}</span>
+                  {navItem.badge > 0 && (
+                    <span className="bg-[#C24136] text-white text-[10px] font-bold px-1.5 rounded-full">
+                      {navItem.badge}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </nav>
+        )}
       </header>
 
       {/* Floating Toast Alert */}
@@ -2096,7 +2251,7 @@ function App() {
                 </div>
 
                 {/* Hero Headline */}
-                <h1 className="font-serif text-5xl sm:text-6xl lg:text-7xl font-bold tracking-tight text-[#1A1D1B] leading-[1.08]">
+                <h1 className="font-serif text-3xl sm:text-6xl lg:text-7xl font-bold tracking-tight text-[#1A1D1B] leading-[1.08]">
                   Lost something on<br />
                   campus? Sign in to<br />
                   access Findly.
@@ -2136,37 +2291,37 @@ function App() {
                 </div>
               </div>
 
-              {/* Right Column: Visual Teaser Mockup Cards (Sage Backpack & Peach Smartphone vectors) */}
+              {/* Right Column: Visual Teaser Mockup Cards (Zero overlap grid on mobile, layered collage on sm+) */}
               <div className="lg:col-span-5 relative flex justify-center lg:justify-end">
-                <div className="relative w-full max-w-sm sm:max-w-md h-[400px]">
+                <div className="w-full max-w-md grid grid-cols-2 gap-3 sm:block sm:relative sm:h-[400px]">
                   {/* Card 1: Sage backpack (Green pastel) */}
-                  <div className="absolute top-2 left-4 sm:left-2 w-52 sm:w-60 bg-white rounded-3xl p-4 sm:p-5 shadow-[0_12px_32px_rgba(0,0,0,0.06)] border border-[#EDEAE2] -rotate-3 transition-all duration-300 ease-out hover:-translate-y-2 hover:rotate-0 hover:shadow-[0_20px_40px_rgba(0,0,0,0.12)] cursor-pointer">
-                    <div className="w-full h-32 sm:h-36 rounded-2xl bg-[#D5E8DB] flex items-center justify-center p-3">
+                  <div className="sm:absolute sm:top-2 sm:left-2 sm:w-60 bg-white rounded-2xl sm:rounded-3xl p-3.5 sm:p-5 shadow-[0_12px_32px_rgba(0,0,0,0.06)] border border-[#EDEAE2] sm:-rotate-3 transition-all duration-300 ease-out sm:hover:-translate-y-2 sm:hover:rotate-0 hover:shadow-[0_20px_40px_rgba(0,0,0,0.12)] cursor-pointer">
+                    <div className="w-full h-28 sm:h-36 rounded-xl sm:rounded-2xl bg-[#D5E8DB] flex items-center justify-center p-3">
                       <BackpackVector />
                     </div>
-                    <div className="mt-3.5 space-y-1">
-                      <h4 className="font-semibold text-sm text-[#1A1D1B]">Sage backpack</h4>
-                      <span className="inline-block text-[11px] font-medium text-[#2E5F46] bg-[#E1EFE6] px-2 py-0.5 rounded-full">
+                    <div className="mt-3 sm:mt-3.5 space-y-1">
+                      <h4 className="font-semibold text-xs sm:text-sm text-[#1A1D1B]">Sage backpack</h4>
+                      <span className="inline-block text-[10.5px] sm:text-[11px] font-medium text-[#2E5F46] bg-[#E1EFE6] px-2 py-0.5 rounded-full">
                         Found in Library
                       </span>
                     </div>
                   </div>
 
                   {/* Card 2: Peach smartphone (Peach pastel) */}
-                  <div className="absolute top-24 right-2 sm:right-4 w-52 sm:w-60 bg-white rounded-3xl p-4 sm:p-5 shadow-[0_16px_40px_rgba(0,0,0,0.08)] border border-[#EDEAE2] rotate-3 transition-all duration-300 ease-out hover:-translate-y-2 hover:rotate-0 hover:shadow-[0_20px_40px_rgba(0,0,0,0.12)] z-20 cursor-pointer">
-                    <div className="w-full h-32 sm:h-36 rounded-2xl bg-[#FCE3D2] flex items-center justify-center p-3">
+                  <div className="sm:absolute sm:top-24 sm:right-4 sm:w-60 bg-white rounded-2xl sm:rounded-3xl p-3.5 sm:p-5 shadow-[0_16px_40px_rgba(0,0,0,0.08)] border border-[#EDEAE2] sm:rotate-3 transition-all duration-300 ease-out sm:hover:-translate-y-2 sm:hover:rotate-0 hover:shadow-[0_20px_40px_rgba(0,0,0,0.12)] z-20 cursor-pointer">
+                    <div className="w-full h-28 sm:h-36 rounded-xl sm:rounded-2xl bg-[#FCE3D2] flex items-center justify-center p-3">
                       <PhoneVector variant="peach" />
                     </div>
-                    <div className="mt-3.5 space-y-1">
-                      <h4 className="font-semibold text-sm text-[#1A1D1B]">Peach smartphone</h4>
-                      <span className="inline-block text-[11px] font-medium text-[#C24136] bg-[#FCEAE6] px-2 py-0.5 rounded-full">
+                    <div className="mt-3 sm:mt-3.5 space-y-1">
+                      <h4 className="font-semibold text-xs sm:text-sm text-[#1A1D1B]">Peach smartphone</h4>
+                      <span className="inline-block text-[10.5px] sm:text-[11px] font-medium text-[#C24136] bg-[#FCEAE6] px-2 py-0.5 rounded-full">
                         Reported Lost
                       </span>
                     </div>
                   </div>
 
                   {/* Floating Prediction Pill */}
-                  <div className="absolute bottom-8 left-8 sm:left-12 z-30 bg-white/95 backdrop-blur-md rounded-2xl p-4 shadow-[0_12px_30px_rgba(0,0,0,0.08)] border border-[#EDEAE2] max-w-[210px] space-y-1.5 transition-all duration-300 ease-out hover:-translate-y-2 hover:shadow-[0_24px_48px_rgba(0,0,0,0.14)] cursor-pointer">
+                  <div className="col-span-2 sm:col-span-1 sm:absolute sm:bottom-8 sm:left-12 z-30 bg-white/95 backdrop-blur-md rounded-2xl p-4 shadow-[0_12px_30px_rgba(0,0,0,0.08)] border border-[#EDEAE2] sm:max-w-[210px] space-y-1.5 transition-all duration-300 ease-out sm:hover:-translate-y-2 hover:shadow-[0_24px_48px_rgba(0,0,0,0.14)] cursor-pointer">
                     <span className="text-[10px] uppercase font-bold tracking-wider text-[#6C726D]">
                       AI Match Engine
                     </span>
@@ -2242,7 +2397,7 @@ function App() {
                     </div>
 
                     {/* Hero Headline - Expanded, Bold & Impactful */}
-                    <h1 className="font-serif text-5xl sm:text-6xl lg:text-7xl font-bold tracking-tight text-[#1A1D1B] leading-[1.08]">
+                    <h1 className="font-serif text-3xl sm:text-6xl lg:text-7xl font-bold tracking-tight text-[#1A1D1B] leading-[1.08]">
                       Lost something on<br />
                       campus? Let's<br />
                       bring it back.
@@ -2271,14 +2426,14 @@ function App() {
                         />
                         <button
                           type="submit"
-                          className="bg-[#1E3A2F] hover:bg-[#162C23] text-white text-sm font-medium px-7 py-3 rounded-full transition-all duration-200 hover:-translate-y-0.5 hover:shadow-md active:scale-95 shrink-0 cursor-pointer"
+                          className="bg-[#1E3A2F] hover:bg-[#162C23] text-white text-xs sm:text-sm font-medium px-4 sm:px-7 py-2.5 sm:py-3 rounded-full transition-all duration-200 hover:-translate-y-0.5 hover:shadow-md active:scale-95 shrink-0 cursor-pointer"
                         >
                           Search
                         </button>
                       </form>
 
                       {/* Quick Action Pills: "I lost something" & "I found something" */}
-                      <div className="flex items-center gap-3 pt-4">
+                      <div className="flex flex-wrap items-center gap-2.5 sm:gap-3 pt-4">
                         <button
                           onClick={() => {
                             setReportType('Lost');
@@ -2302,34 +2457,34 @@ function App() {
                     </div>
                   </div>
 
-                  {/* Right Column: Layered Floating Cards (Vector Graphics from Image 1) */}
-                  <div className="lg:col-span-5 relative flex justify-center py-6">
-                    <div className="relative w-full max-w-md h-[340px]">
+                  {/* Right Column: Layered Floating Cards (Zero overlap grid on mobile, layered collage on sm+) */}
+                  <div className="lg:col-span-5 relative flex justify-center py-4 sm:py-6">
+                    <div className="w-full max-w-md grid grid-cols-2 gap-3 sm:block sm:relative sm:h-[340px]">
                       {/* Card 1: Green Card (Sage backpack Vector Graphic) */}
-                      <div className="absolute top-0 left-0 bg-white rounded-3xl p-4 shadow-[0_12px_32px_rgba(0,0,0,0.06)] border border-[#EDEAE2] w-60 z-10 -rotate-2 transition-all duration-300 ease-out hover:-translate-y-2 hover:rotate-0 hover:shadow-[0_20px_40px_rgba(0,0,0,0.12)] cursor-pointer">
-                        <div className="bg-[#D5E8DB] rounded-2xl h-36 flex items-center justify-center p-3">
+                      <div className="sm:absolute sm:top-0 sm:left-0 bg-white rounded-2xl sm:rounded-3xl p-3.5 sm:p-4 shadow-[0_12px_32px_rgba(0,0,0,0.06)] border border-[#EDEAE2] sm:w-60 z-10 sm:-rotate-2 transition-all duration-300 ease-out sm:hover:-translate-y-2 sm:hover:rotate-0 hover:shadow-[0_20px_40px_rgba(0,0,0,0.12)] cursor-pointer">
+                        <div className="bg-[#D5E8DB] rounded-xl sm:rounded-2xl h-28 sm:h-36 flex items-center justify-center p-3">
                           <BackpackVector />
                         </div>
-                        <div className="pt-3">
-                          <h4 className="font-medium text-sm text-[#1A1D1B]">Sage backpack</h4>
-                          <span className="inline-block mt-1 bg-[#E1EFE6] text-[#2E5F46] text-[11px] font-semibold px-2.5 py-0.5 rounded-full">
+                        <div className="pt-2.5 sm:pt-3">
+                          <h4 className="font-medium text-xs sm:text-sm text-[#1A1D1B]">Sage backpack</h4>
+                          <span className="inline-block mt-1 bg-[#E1EFE6] text-[#2E5F46] text-[10.5px] sm:text-[11px] font-semibold px-2.5 py-0.5 rounded-full">
                             Found
                           </span>
                         </div>
                       </div>
 
                       {/* Card 2: Peach Card (Peach smartphone Vector Graphic) */}
-                      <div className="absolute top-8 right-2 bg-white rounded-3xl p-4 shadow-[0_12px_32px_rgba(0,0,0,0.06)] border border-[#EDEAE2] w-60 z-20 rotate-2 transition-all duration-300 ease-out hover:-translate-y-2 hover:rotate-0 hover:shadow-[0_20px_40px_rgba(0,0,0,0.12)] cursor-pointer">
-                        <div className="bg-[#FCE3D2] rounded-2xl h-36 flex items-center justify-center p-3">
+                      <div className="sm:absolute sm:top-8 sm:right-2 bg-white rounded-2xl sm:rounded-3xl p-3.5 sm:p-4 shadow-[0_12px_32px_rgba(0,0,0,0.06)] border border-[#EDEAE2] sm:w-60 z-20 sm:rotate-2 transition-all duration-300 ease-out sm:hover:-translate-y-2 sm:hover:rotate-0 hover:shadow-[0_20px_40px_rgba(0,0,0,0.12)] cursor-pointer">
+                        <div className="bg-[#FCE3D2] rounded-xl sm:rounded-2xl h-28 sm:h-36 flex items-center justify-center p-3">
                           <PhoneVector variant="peach" />
                         </div>
-                        <div className="pt-3">
-                          <h4 className="font-medium text-sm text-[#1A1D1B]">Peach smartphone</h4>
+                        <div className="pt-2.5 sm:pt-3">
+                          <h4 className="font-medium text-xs sm:text-sm text-[#1A1D1B]">Peach smartphone</h4>
                         </div>
                       </div>
 
                       {/* Card 3: Predicted status Card (Pending) */}
-                      <div className="absolute bottom-2 left-16 bg-white rounded-2xl p-4 shadow-[0_16px_40px_rgba(0,0,0,0.08)] border border-[#EDEAE2] w-64 z-30 space-y-1.5 transition-all duration-300 ease-out hover:-translate-y-2 hover:shadow-[0_24px_48px_rgba(0,0,0,0.14)] cursor-pointer">
+                      <div className="col-span-2 sm:col-span-1 sm:absolute sm:bottom-2 sm:left-16 bg-white rounded-2xl p-4 shadow-[0_16px_40px_rgba(0,0,0,0.08)] border border-[#EDEAE2] sm:w-64 z-30 space-y-1.5 transition-all duration-300 ease-out sm:hover:-translate-y-2 hover:shadow-[0_24px_48px_rgba(0,0,0,0.14)] cursor-pointer">
                         <span className="text-[11px] font-medium text-[#6C726D] block">
                           Predicted status
                         </span>
@@ -2405,7 +2560,7 @@ function App() {
                 </div>
 
                 {/* Page Title */}
-                <h1 className="font-serif text-4xl sm:text-5xl font-bold text-[#1A1D1B] tracking-tight">
+                <h1 className="font-serif text-3xl sm:text-5xl font-bold text-[#1A1D1B] tracking-tight">
                   Browse items
                 </h1>
 
@@ -2547,10 +2702,10 @@ function App() {
                           <div
                             key={item.id}
                             onClick={() => setSelectedItemModal(item)}
-                            className="bg-white rounded-xl px-4 py-3 sm:py-3.5 min-h-[96px] sm:h-[96px] border border-[#EDEAE2] shadow-2xs hover:border-[#1E3A2F]/40 hover:-translate-y-1.5 hover:shadow-md transition-all duration-300 ease-out cursor-pointer flex items-center justify-between gap-4 group"
+                            className="bg-white rounded-xl px-4 py-3.5 min-h-[96px] border border-[#EDEAE2] shadow-2xs hover:border-[#1E3A2F]/40 hover:-translate-y-1.5 hover:shadow-md transition-all duration-300 ease-out cursor-pointer flex flex-col sm:flex-row sm:items-center justify-between gap-3 sm:gap-4 group"
                           >
                             {/* Left: Pastel Vector Thumbnail & Text Details */}
-                            <div className="flex items-center gap-4 min-w-0">
+                            <div className="flex items-center gap-3.5 sm:gap-4 min-w-0">
                               {renderItemThumbnail(item, 'sm')}
                               <div className="min-w-0 flex flex-col justify-center">
                                 <h3 className="font-serif font-bold text-base text-[#1A1D1B] truncate">
@@ -2560,9 +2715,9 @@ function App() {
                                   {item.location} · {item.dateText} · {item.id}
                                 </p>
                                 {item.reportType === 'Lost' && (
-                                  <div className="flex items-center gap-2 mt-1">
+                                  <div className="flex flex-wrap items-center gap-2 mt-1">
                                     <span className="text-[10.5px] font-mono font-medium text-[#2E5F46] bg-[#E1EFE6] px-2 py-0.5 rounded-full inline-flex items-center gap-1">
-                                      <Clock className="w-3 h-3 text-[#2E5F46]" />
+                                      <Clock className="w-3 h-3 text-[#2E5F46] shrink-0" />
                                       Estimated turnaround: ~{item.avgFoundDays || computeRecoveryPrediction(item).avgDays} days
                                     </span>
                                   </div>
@@ -2571,7 +2726,7 @@ function App() {
                             </div>
 
                             {/* Right: Badge & View Details Link */}
-                            <div className="flex items-center gap-5 shrink-0">
+                            <div className="flex items-center justify-between sm:justify-end gap-4 sm:gap-5 shrink-0 pt-2 sm:pt-0 border-t sm:border-t-0 border-[#F0EDE6] w-full sm:w-auto">
                               <span
                                 className={`text-[11px] font-bold uppercase tracking-wider px-2.5 py-0.5 rounded-md ${item.reportType === 'Found'
                                   ? 'bg-[#E1EFE6] text-[#2E5F46]'
@@ -2647,12 +2802,12 @@ function App() {
                 </div>
 
                 {/* Page Title */}
-                <h1 className="font-serif text-4xl sm:text-5xl font-bold text-[#1A1D1B] tracking-tight">
+                <h1 className="font-serif text-3xl sm:text-5xl font-bold text-[#1A1D1B] tracking-tight">
                   Report an item
                 </h1>
 
                 {/* Stepper: 1 Details · 2 Review · 3 Done */}
-                <div className="flex items-center gap-5 text-sm pt-1">
+                <div className="flex flex-wrap items-center gap-3 sm:gap-5 text-sm pt-1">
                   <span className="font-semibold text-[#1A1D1B]">1 Details</span>
                   <span className="text-[#9CA3AF]">2 Review</span>
                   <span className="text-[#9CA3AF]">3 Done</span>
@@ -2687,11 +2842,11 @@ function App() {
                 {/* Report Form Layout: Left Form + Right Sidebar Cards */}
                 <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start pt-2 relative z-10">
                   {/* Left Column: Main Form */}
-                  <div className="lg:col-span-8 bg-white rounded-2xl p-7 sm:p-9 border border-[#EDEAE2] shadow-xs space-y-7">
+                  <div className="lg:col-span-8 bg-white rounded-2xl p-5 sm:p-9 border border-[#EDEAE2] shadow-xs space-y-6 sm:space-y-7">
                     {/* Lost vs Found Radio Toggle */}
-                    <div className="flex items-center gap-3 pb-3 border-b border-[#F0EDE6]">
+                    <div className="flex flex-col sm:flex-row sm:items-center gap-2.5 sm:gap-3 pb-3 border-b border-[#F0EDE6]">
                       <span className="text-xs font-semibold text-[#1A1D1B] uppercase tracking-wider">I am reporting:</span>
-                      <div className="flex gap-2">
+                      <div className="flex flex-wrap gap-2">
                         <button
                           type="button"
                           onClick={() => setReportType('Lost')}
@@ -2812,25 +2967,39 @@ function App() {
                         </div>
                       </div>
 
-                      {/* Section 3: Photo Dropzone (3 Mini Vector Icons matching Image 3) */}
-                      <div className="border-2 border-dashed border-[#D5D2C8] rounded-2xl p-6 text-center bg-[#FAF9F5] space-y-2">
+                      {/* Section 3: Photo Dropzone (Camera Capture + Browse Files) */}
+                      <div className="border-2 border-dashed border-[#D5D2C8] rounded-2xl p-5 sm:p-6 text-center bg-[#FAF9F5] space-y-3">
                         {uploadedPhotoPreview ? (
-                          <div className="flex items-center justify-between">
-                            <img src={uploadedPhotoPreview} alt="Preview" className="w-16 h-16 object-cover rounded-xl" />
-                            <span className="text-xs text-[#2E5F46] font-medium">Photo attached for MobileNetV2 embedding</span>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setUploadedPhoto(null);
-                                setUploadedPhotoPreview(null);
-                              }}
-                              className="text-xs bg-[#FCEAE6] text-[#C24136] px-3 py-1 rounded-lg"
-                            >
-                              Remove
-                            </button>
+                          <div className="flex flex-col sm:flex-row items-center justify-between gap-3">
+                            <img src={uploadedPhotoPreview} alt="Preview" className="w-20 h-20 sm:w-16 sm:h-16 object-cover rounded-xl border border-[#EDEAE2]" />
+                            <span className="text-xs text-[#2E5F46] font-medium text-center sm:text-left">
+                              Photo attached for MobileNetV2 visual matching
+                            </span>
+                            <div className="flex items-center gap-2 shrink-0">
+                              <button
+                                type="button"
+                                onClick={handleOpenCameraClick}
+                                className="text-xs bg-white border border-[#EDEAE2] text-[#1E3A2F] hover:bg-[#F0EDE6] px-3 py-1.5 rounded-lg font-medium flex items-center gap-1 cursor-pointer"
+                              >
+                                <Camera className="w-3.5 h-3.5" />
+                                <span>Retake</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setUploadedPhoto(null);
+                                  setUploadedPhotoPreview(null);
+                                  if (fileInputRef.current) fileInputRef.current.value = '';
+                                  if (cameraInputRef.current) cameraInputRef.current.value = '';
+                                }}
+                                className="text-xs bg-[#FCEAE6] text-[#C24136] px-3 py-1.5 rounded-lg font-medium cursor-pointer"
+                              >
+                                Remove
+                              </button>
+                            </div>
                           </div>
                         ) : (
-                          <label className="cursor-pointer block space-y-2.5 py-1">
+                          <div className="space-y-3 py-1">
                             {/* 3 mini flat graphic icons: green backpack, black phone, maroon notebook */}
                             <div className="flex items-center justify-center gap-3">
                               <span className="w-6 h-8 rounded-md bg-[#D5E8DB] p-1 flex items-center justify-center shadow-2xs">
@@ -2843,31 +3012,61 @@ function App() {
                                 <NotebookVector />
                               </span>
                             </div>
-                            <div className="text-sm font-medium text-[#1A1D1B]">
-                              Drop a photo here or <span className="underline">browse files</span>
+                            <p className="text-sm font-medium text-[#1A1D1B]">
+                              Take a live photo or choose an image from your device
+                            </p>
+                            <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
+                              <button
+                                type="button"
+                                onClick={handleOpenCameraClick}
+                                className="bg-[#1E3A2F] hover:bg-[#162C23] text-white text-xs sm:text-sm font-medium px-4 py-2.5 rounded-xl flex items-center gap-2 transition-colors shadow-xs cursor-pointer"
+                              >
+                                <Camera className="w-4 h-4" />
+                                <span>Take Photo (Camera)</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => fileInputRef.current?.click()}
+                                className="bg-white border border-[#EDEAE2] hover:bg-[#F0EDE6] text-[#1A1D1B] text-xs sm:text-sm font-medium px-4 py-2.5 rounded-xl flex items-center gap-2 transition-colors shadow-2xs cursor-pointer"
+                              >
+                                <Upload className="w-4 h-4 text-[#2E5F46]" />
+                                <span>Browse Files</span>
+                              </button>
                             </div>
-                            <input
-                              type="file"
-                              accept="image/*"
-                              className="hidden"
-                              onChange={(e) => {
-                                const file = e.target.files[0];
-                                if (file) {
-                                  setUploadedPhoto(file);
-                                  const reader = new FileReader();
-                                  reader.onloadend = () => {
-                                    setUploadedPhotoPreview(reader.result);
-                                  };
-                                  reader.readAsDataURL(file);
-                                }
-                              }}
-                            />
-                          </label>
+                            <p className="text-[11px] text-[#6C726D]">
+                              Camera opens directly on mobile phones • Supports JPG, PNG, WebP (EXIF stripped automatically)
+                            </p>
+                          </div>
                         )}
+
+                        {/* Hidden native inputs: 1) Device Camera Capture (mobile), 2) File Picker */}
+                        <input
+                          ref={cameraInputRef}
+                          type="file"
+                          accept="image/*"
+                          capture="environment"
+                          className="hidden"
+                          onChange={(e) => {
+                            const file = e.target.files?.[0];
+                            if (file) handleSelectedPhotoFile(file);
+                            e.target.value = '';
+                          }}
+                        />
+                        <input
+                          ref={fileInputRef}
+                          type="file"
+                          accept="image/*"
+                          className="hidden"
+                          onChange={(e) => {
+                            const file = e.target.files?.[0];
+                            if (file) handleSelectedPhotoFile(file);
+                            e.target.value = '';
+                          }}
+                        />
                       </div>
 
                       {/* Bottom Action Buttons (Continue, Clear form & Save draft) */}
-                      <div className="flex items-center gap-3 pt-2">
+                      <div className="flex flex-wrap items-center gap-2.5 sm:gap-3 pt-2">
                         <button
                           type="submit"
                           disabled={isSubmitting}
@@ -3037,7 +3236,7 @@ function App() {
 
                 <div className="flex flex-wrap items-center justify-between gap-4">
                   <div>
-                    <h1 className="font-serif text-4xl sm:text-5xl font-bold text-[#1A1D1B] tracking-tight">
+                    <h1 className="font-serif text-3xl sm:text-5xl font-bold text-[#1A1D1B] tracking-tight">
                       My claims &amp; Match alerts
                     </h1>
                     <p className="text-sm text-[#6C726D] mt-1">
@@ -3281,13 +3480,13 @@ function App() {
                     {displayedClaimsMatches.map((match) => (
                       <div
                         key={match.id}
-                        className={`bg-white rounded-2xl p-6 border shadow-xs space-y-4 relative transition-all ${match.isDirectUserMatch
+                        className={`bg-white rounded-2xl p-4 sm:p-6 border shadow-xs space-y-4 relative transition-all ${match.isDirectUserMatch
                           ? 'border-[#386A51] ring-2 ring-[#2E5F46]/10 shadow-sm'
                           : 'border-[#EDEAE2]'
                           }`}
                       >
-                        <div className="flex items-center justify-between border-b border-[#F0EDE6] pb-3">
-                          <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#F0EDE6] pb-3">
+                          <div className="flex flex-wrap items-center gap-2">
                             <span className="text-xs font-mono font-semibold text-[#2E5F46]">
                               MATCH CANDIDATE #{match.id}
                             </span>
@@ -3303,7 +3502,7 @@ function App() {
                           </span>
                         </div>
 
-                        <div className="grid grid-cols-2 gap-4">
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 sm:gap-4">
                           {/* Lost Side */}
                           <div className="bg-[#FAF9F5] p-3.5 rounded-xl border border-[#FBE4D8] space-y-2 flex flex-col items-center">
                             <span className="text-[10px] font-bold text-[#C24136] bg-[#FCEAE6] px-2 py-0.5 rounded uppercase tracking-wide">
@@ -3412,7 +3611,7 @@ function App() {
           ===================================================================== */}
       {selectedItemModal && (
         <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-3xl max-w-lg w-full p-7 border border-[#EDEAE2] shadow-2xl space-y-5 animate-in fade-in duration-150">
+          <div className="bg-white rounded-3xl max-w-lg w-full max-h-[90vh] overflow-y-auto p-5 sm:p-7 border border-[#EDEAE2] shadow-2xl space-y-5 animate-in fade-in duration-150">
             <div className="flex items-center justify-between border-b border-[#F0EDE6] pb-3">
               <div className="flex items-center gap-2">
                 <span className="font-mono text-xs text-[#6C726D]">{selectedItemModal.id}</span>
@@ -3545,9 +3744,9 @@ function App() {
           ===================================================================== */}
       {activeClaimModal && (
         <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-3xl max-w-lg w-full p-7 border border-[#EDEAE2] shadow-2xl space-y-5 animate-in fade-in duration-150">
-            <div className="flex items-center justify-between border-b border-[#F0EDE6] pb-3">
-              <div className="flex items-center gap-2">
+          <div className="bg-white rounded-3xl max-w-lg w-full max-h-[90vh] overflow-y-auto p-5 sm:p-7 border border-[#EDEAE2] shadow-2xl space-y-5 animate-in fade-in duration-150">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#F0EDE6] pb-3">
+              <div className="flex flex-wrap items-center gap-2">
                 <span className="font-mono text-xs font-semibold text-[#2E5F46]">
                   OFFICIAL CLAIM #{activeClaimModal.id}
                 </span>
@@ -3564,7 +3763,7 @@ function App() {
             </div>
 
             {/* Side-by-side verification preview */}
-            <div className="grid grid-cols-2 gap-3 bg-[#FAF9F5] p-4 rounded-2xl border border-[#EDEAE2]">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 bg-[#FAF9F5] p-4 rounded-2xl border border-[#EDEAE2]">
               <div className="space-y-1.5 text-center">
                 <span className="text-[10px] font-bold text-[#C24136] bg-[#FCEAE6] px-2 py-0.5 rounded">
                   LOST REPORT
@@ -3669,6 +3868,87 @@ function App() {
       )}
 
       {/* =====================================================================
+          LIVE CAMERA CAPTURE MODAL (Desktop/Laptop WebRTC + Mobile Fallback)
+          ===================================================================== */}
+      {showCameraModal && (
+        <div className="fixed inset-0 z-50 bg-black/65 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-3xl max-w-md w-full max-h-[90vh] overflow-y-auto p-5 sm:p-6 border border-[#EDEAE2] shadow-2xl space-y-4 animate-in fade-in duration-150">
+            <div className="flex items-center justify-between border-b border-[#F0EDE6] pb-3">
+              <div className="flex items-center gap-2">
+                <Camera className="w-4 h-4 text-[#1E3A2F]" />
+                <h3 className="font-serif font-bold text-lg text-[#1A1D1B]">Take Item Photo</h3>
+              </div>
+              <button
+                type="button"
+                onClick={stopCameraStream}
+                className="text-[#6C726D] hover:text-[#1A1D1B] cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {cameraError ? (
+              <div className="bg-[#FCEAE6] border border-[#F5D5CE] rounded-2xl p-4 text-xs text-[#8C3A27] space-y-3">
+                <p>{cameraError}</p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    stopCameraStream();
+                    cameraInputRef.current?.click();
+                  }}
+                  className="bg-[#1E3A2F] text-white text-xs font-semibold px-4 py-2 rounded-xl cursor-pointer"
+                >
+                  Use Device Camera / Picker
+                </button>
+              </div>
+            ) : (
+              <div className="space-y-3">
+                <div className="rounded-2xl overflow-hidden bg-black aspect-[4/3] flex items-center justify-center border border-[#EDEAE2]">
+                  <video
+                    ref={videoRef}
+                    autoPlay
+                    playsInline
+                    muted
+                    className="w-full h-full object-cover"
+                  />
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const nextMode = cameraFacingMode === 'environment' ? 'user' : 'environment';
+                      setCameraFacingMode(nextMode);
+                      startLiveCamera(nextMode);
+                    }}
+                    className="bg-[#FAF9F5] border border-[#EDEAE2] text-[#1A1D1B] text-xs font-medium px-3.5 py-2.5 rounded-xl hover:bg-[#F0EDE6] cursor-pointer"
+                  >
+                    Switch Camera
+                  </button>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={stopCameraStream}
+                      className="bg-white border border-[#EDEAE2] text-[#6C726D] text-xs font-medium px-4 py-2.5 rounded-xl hover:bg-[#FAF9F5] cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleCaptureSnapshot}
+                      className="bg-[#1E3A2F] hover:bg-[#162C23] text-white text-xs font-semibold px-5 py-2.5 rounded-xl flex items-center gap-1.5 shadow-sm cursor-pointer"
+                    >
+                      <Camera className="w-4 h-4" />
+                      <span>Capture Photo</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* =====================================================================
           CAMPUS AUTHENTICATION MODAL (GLA Institutional @gla.ac.in Verified Login)
           ===================================================================== */}
       <AuthModal
@@ -3686,7 +3966,7 @@ function App() {
           ===================================================================== */}
       {showOperatorModal && (
         <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-3xl max-w-md w-full p-7 border border-[#EDEAE2] shadow-2xl space-y-5 animate-in fade-in zoom-in-95 duration-150">
+          <div className="bg-white rounded-3xl max-w-md w-full max-h-[90vh] overflow-y-auto p-5 sm:p-7 border border-[#EDEAE2] shadow-2xl space-y-5 animate-in fade-in zoom-in-95 duration-150">
             <div className="flex items-start justify-between border-b border-[#F0EDE6] pb-4">
               <div className="space-y-1">
                 <span className="inline-flex items-center gap-1.5 bg-[#1E3A2F] text-[#86EFAC] text-[10.5px] font-bold uppercase tracking-wider px-2.5 py-0.5 rounded-full">

@@ -203,7 +203,7 @@ export default function DataVisualsView({ onNavigateReport, onNavigateBrowse, sh
             <BarChart3 className="w-3.5 h-3.5" />
             <span>Campus Intelligence &amp; ML Evaluation</span>
           </div>
-          <h1 className="font-serif text-4xl sm:text-5xl font-bold text-[#1A1D1B] tracking-tight">
+          <h1 className="font-serif text-3xl sm:text-5xl font-bold text-[#1A1D1B] tracking-tight">
             Data visuals &amp; Insights
           </h1>
           <p className="text-sm text-[#6C726D] leading-relaxed">
@@ -212,10 +212,10 @@ export default function DataVisualsView({ onNavigateReport, onNavigateBrowse, sh
         </div>
 
         {/* Time Period Selector Tabs */}
-        <div className="flex items-center bg-white p-1 rounded-xl border border-[#EDEAE2] shadow-2xs self-start md:self-auto">
+        <div className="flex flex-wrap items-center bg-white p-1 rounded-xl border border-[#EDEAE2] shadow-2xs self-start md:self-auto gap-1">
           <button
             onClick={() => setTimeRange('month')}
-            className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors ${
+            className={`px-2.5 sm:px-3 py-1.5 rounded-lg text-[11px] sm:text-xs font-medium transition-colors ${
               timeRange === 'month' ? 'bg-[#1E3A2F] text-white' : 'text-[#6C726D] hover:text-[#1A1D1B]'
             }`}
           >
@@ -223,7 +223,7 @@ export default function DataVisualsView({ onNavigateReport, onNavigateBrowse, sh
           </button>
           <button
             onClick={() => setTimeRange('semester')}
-            className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors ${
+            className={`px-2.5 sm:px-3 py-1.5 rounded-lg text-[11px] sm:text-xs font-medium transition-colors ${
               timeRange === 'semester' ? 'bg-[#1E3A2F] text-white' : 'text-[#6C726D] hover:text-[#1A1D1B]'
             }`}
           >
@@ -231,7 +231,7 @@ export default function DataVisualsView({ onNavigateReport, onNavigateBrowse, sh
           </button>
           <button
             onClick={() => setTimeRange('year')}
-            className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors ${
+            className={`px-2.5 sm:px-3 py-1.5 rounded-lg text-[11px] sm:text-xs font-medium transition-colors ${
               timeRange === 'year' ? 'bg-[#1E3A2F] text-white' : 'text-[#6C726D] hover:text-[#1A1D1B]'
             }`}
           >
@@ -728,14 +728,14 @@ export default function DataVisualsView({ onNavigateReport, onNavigateBrowse, sh
       {/* =====================================================================
           4. ROW 3: MACHINE LEARNING ALGORITHM BENCHMARK (Capstone Slide 5)
           ===================================================================== */}
-      <div className="bg-white rounded-3xl p-7 sm:p-9 border border-[#EDEAE2] shadow-xs space-y-7 hover:-translate-y-1 hover:shadow-md transition-all duration-300 ease-out">
+      <div className="bg-white rounded-3xl p-5 sm:p-9 border border-[#EDEAE2] shadow-xs space-y-7 hover:-translate-y-1 hover:shadow-md transition-all duration-300 ease-out">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-[#F0EDE6] pb-4">
           <div>
             <div className="inline-flex items-center gap-1.5 bg-[#E1EFE6] text-[#2E5F46] text-xs font-semibold px-2.5 py-0.5 rounded-full mb-1">
               <Sparkles className="w-3.5 h-3.5" />
               <span>BTech Academic Capstone Viva Requirement</span>
             </div>
-            <h3 className="font-serif font-bold text-3xl text-[#1A1D1B]">
+            <h3 className="font-serif font-bold text-2xl sm:text-3xl text-[#1A1D1B]">
               Supervised Recovery Status Prediction Models
             </h3>
             <p className="text-xs text-[#6C726D] mt-1">
@@ -744,7 +744,7 @@ export default function DataVisualsView({ onNavigateReport, onNavigateBrowse, sh
           </div>
 
           {/* Model Switcher Buttons */}
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             {Object.keys(mlModels).map((key) => {
               const m = mlModels[key];
               const isSelected = selectedModel === key;
@@ -769,7 +769,7 @@ export default function DataVisualsView({ onNavigateReport, onNavigateBrowse, sh
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-center">
           {/* Dual Bar Comparison Graph */}
           <div className="lg:col-span-7 space-y-5">
-            <div className="flex items-center justify-between text-xs text-[#6C726D]">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#6C726D]">
               <span className="font-medium">Algorithm Performance (Accuracy &amp; F1-Score)</span>
               <div className="flex items-center gap-4">
                 <div className="flex items-center gap-1.5">

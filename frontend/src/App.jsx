@@ -346,14 +346,75 @@ export function detectItemEntity(item) {
   return 'generic';
 }
 
-export function computeItemSimilarity(itemA, itemB, minThreshold = 65) {
+const GENERIC_CATEGORY_TERMS = new Set([
+  'bottle', 'bag', 'backpack', 'phone', 'smartphone', 'charger', 'adapter',
+  'earbuds', 'headphones', 'card', 'notebook', 'book', 'campus', 'reported', 'item'
+]);
+
+function bigramSimilarity(strA = '', strB = '') {
+  const a = strA.toLowerCase().replace(/\s+/g, '');
+  const b = strB.toLowerCase().replace(/\s+/g, '');
+  if (!a || !b) return 0;
+  if (a === b) return 1;
+  if (a.length < 2 || b.length < 2) return a === b ? 1 : 0;
+
+  const bigramsA = new Map();
+  for (let i = 0; i < a.length - 1; i++) {
+    const bg = a.slice(i, i + 2);
+    bigramsA.set(bg, (bigramsA.get(bg) || 0) + 1);
+  }
+  let matches = 0;
+  for (let i = 0; i < b.length - 1; i++) {
+    const bg = b.slice(i, i + 2);
+    const cnt = bigramsA.get(bg) || 0;
+    if (cnt > 0) {
+      matches++;
+      bigramsA.set(bg, cnt - 1);
+    }
+  }
+  return (2 * matches) / ((a.length - 1) + (b.length - 1));
+}
+
+function computeTfIdfCosine(textA = '', textB = '') {
+  const toksA = cleanTokens(textA);
+  const toksB = cleanTokens(textB);
+  if (toksA.length === 0 || toksB.length === 0) return 0;
+
+  const buildVec = (toks) => {
+    const vec = {};
+    toks.forEach((t) => {
+      const idfWeight = GENERIC_CATEGORY_TERMS.has(t) ? 0.6 : 1.0;
+      vec[t] = (vec[t] || 0) + idfWeight;
+    });
+    return vec;
+  };
+
+  const vecA = buildVec(toksA);
+  const vecB = buildVec(toksB);
+
+  let dot = 0;
+  let normA = 0;
+  let normB = 0;
+  Object.keys(vecA).forEach((k) => {
+    normA += vecA[k] * vecA[k];
+    if (vecB[k]) dot += vecA[k] * vecB[k];
+  });
+  Object.keys(vecB).forEach((k) => {
+    normB += vecB[k] * vecB[k];
+  });
+
+  if (normA === 0 || normB === 0) return 0;
+  return dot / (Math.sqrt(normA) * Math.sqrt(normB));
+}
+
+export function computeItemSimilarity(itemA, itemB, minThreshold = 65, visualCosinePct = null) {
   const entityA = detectItemEntity(itemA);
   const entityB = detectItemEntity(itemB);
 
   // RULE 1: STRICT INCOMPATIBILITY CHECK
   // A charger must never match a backpack; a phone must never match an ID card!
   if (entityA !== 'generic' && entityB !== 'generic' && entityA !== entityB) {
-    return { score: 0, isMatch: false, reasons: [] };
+    return { score: 0, isMatch: false, reasons: [], hasRealPhotos: false };
   }
 
   // RULE 2: CATEGORY CLASH CHECK
@@ -366,89 +427,126 @@ export function computeItemSimilarity(itemA, itemB, minThreshold = 65) {
     (catB.includes('bag') && (catA.includes('bottle') || catA.includes('card') || catA.includes('electronics')));
 
   if (isCategoryClash) {
-    return { score: 0, isMatch: false, reasons: [] };
+    return { score: 0, isMatch: false, reasons: [], hasRealPhotos: false };
   }
 
   // If one or both are generic, require compatible categories
   if (entityA === 'generic' || entityB === 'generic') {
     const isCatMatch = catA && catB && (catA === catB || catA.includes(catB) || catB.includes(catA));
     if (!isCatMatch) {
-      return { score: 0, isMatch: false, reasons: [] };
+      return { score: 0, isMatch: false, reasons: [], hasRealPhotos: false };
     }
   }
 
-  // RULE 3: SEMANTIC SIMILARITY SCORING (For compatible items)
-  let score = 52; // Base confidence for confirmed same entity type
+  // RULE 3: CALIBRATED TF-IDF, ATTRIBUTE & REAL PHOTO MULTIMODAL SCORING
+  let score = 20; // Base score for verified compatible entity/category
   const reasons = [];
 
   reasons.push(`Semantic entity alignment: Identified as ${entityA !== 'generic' ? entityA : 'matching category'}`);
 
+  // Title & Description TF-IDF cosine similarity (0–32 pts)
+  const titleTfIdf = computeTfIdfCosine(itemA.title || '', itemB.title || '');
+  const descA = (itemA.description || '').trim() === 'Reported on campus.' ? '' : (itemA.description || '').trim();
+  const descB = (itemB.description || '').trim() === 'Reported on campus.' ? '' : (itemB.description || '').trim();
+  const hasBothDescs = Boolean(descA && descB);
+  const descTfIdf = hasBothDescs ? computeTfIdfCosine(descA, descB) : 0;
+
+  if (hasBothDescs) {
+    const combinedText = (0.55 * titleTfIdf) + (0.45 * descTfIdf);
+    score += Math.round(combinedText * 32);
+  } else {
+    score += Math.round(titleTfIdf * 24);
+  }
+
   const titleTokensA = cleanTokens(itemA.title);
   const titleTokensB = cleanTokens(itemB.title);
-
-  // Direct title keyword overlap
   const sharedTitleTokens = titleTokensA.filter((t) => titleTokensB.includes(t));
   if (sharedTitleTokens.length > 0) {
-    score += Math.min(26, sharedTitleTokens.length * 12);
-    reasons.push(`Direct title keyword match: "${sharedTitleTokens.slice(0, 3).join(', ')}"`);
+    reasons.push(`TF-IDF keyword overlap: "${sharedTitleTokens.slice(0, 3).join(', ')}"`);
   }
 
-  // Brand alignment
+  // Brand alignment (+24 exact, fuzzy scaled for typos, -24 strict conflict)
   const brandA = (itemA.brand || '').toLowerCase().trim();
   const brandB = (itemB.brand || '').toLowerCase().trim();
-  const hasBrandA = brandA && brandA !== 'unknown' && brandA !== 'unspecified';
-  const hasBrandB = brandB && brandB !== 'unknown' && brandB !== 'unspecified';
+  const hasBrandA = Boolean(brandA && brandA !== 'unknown' && brandA !== 'unspecified');
+  const hasBrandB = Boolean(brandB && brandB !== 'unknown' && brandB !== 'unspecified');
 
   if (hasBrandA && hasBrandB) {
-    const bTokA = cleanTokens(brandA);
-    const bTokB = cleanTokens(brandB);
-    const sharedBrand = bTokA.filter((b) => bTokB.includes(b));
-    if (sharedBrand.length > 0) {
-      score += 15;
-      reasons.push(`Brand alignment: ${itemA.brand}`);
+    const normA = brandA.replace(/\s+/g, '');
+    const normB = brandB.replace(/\s+/g, '');
+    if (normA === normB) {
+      score += 24;
+      reasons.push(`Exact brand match: ${itemA.brand}`);
     } else {
-      // Conflicting explicit brands (e.g. ASUS vs Apple)
-      score -= 16;
+      const bSim = bigramSimilarity(brandA, brandB);
+      if (bSim >= 0.65) {
+        score += Math.round(24 * bSim);
+        reasons.push(`Brand similarity (${Math.round(bSim * 100)}%): ${itemA.brand} ~ ${itemB.brand}`);
+      } else {
+        score -= 24;
+      }
     }
+  } else {
+    score += 5;
   }
 
-  // Color alignment
+  // Color alignment (+11 exact, +4 unspecified, -12 conflict)
   const colorA = (itemA.color || '').toLowerCase().trim();
   const colorB = (itemB.color || '').toLowerCase().trim();
-  const hasColorA = colorA && colorA !== 'unspecified' && colorA !== 'unknown';
-  const hasColorB = colorB && colorB !== 'unspecified' && colorB !== 'unknown';
+  const hasColorA = Boolean(colorA && colorA !== 'unspecified' && colorA !== 'unknown');
+  const hasColorB = Boolean(colorB && colorB !== 'unspecified' && colorB !== 'unknown');
 
   if (hasColorA && hasColorB) {
     const cTokA = cleanTokens(colorA);
     const cTokB = cleanTokens(colorB);
     const sharedColor = cTokA.filter((c) => cTokB.includes(c));
     if (sharedColor.length > 0) {
-      score += 12;
-      reasons.push(`Color similarity: ${sharedColor.join(', ')}`);
+      score += 11;
+      reasons.push(`Color match: ${sharedColor.join(', ')}`);
     } else {
-      // Conflicting colors (e.g. black vs white)
-      score -= 10;
+      score -= 12;
+    }
+  } else {
+    score += 4;
+  }
+
+  // Location proximity (+13 exact room/spot, +8 same campus zone, 0 different)
+  const locA = (itemA.location || '').toLowerCase().trim();
+  const locB = (itemB.location || '').toLowerCase().trim();
+  if (locA && locB && locA === locB) {
+    score += 13;
+    reasons.push(`Exact campus location match: ${itemA.location}`);
+  } else {
+    const campusZones = ['library', 'cafeteria', 'ab-1', 'ab-2', 'ab-3', 'engineering', 'gate', 'sports', 'canteen', 'hostel', 'lab', 'block 3', 'block 1'];
+    const matchedZone = campusZones.find((z) => locA.includes(z) && locB.includes(z));
+    if (matchedZone) {
+      score += 8;
+      reasons.push(`Location proximity: Both near ${matchedZone.toUpperCase()}`);
     }
   }
 
-  // Location proximity
-  const locA = (itemA.location || '').toLowerCase();
-  const locB = (itemB.location || '').toLowerCase();
-  const campusZones = ['library', 'cafeteria', 'ab-1', 'ab-2', 'ab-3', 'engineering', 'gate', 'sports', 'canteen', 'hostel', 'lab', 'block 3', 'block 1', '205'];
-  const matchedZone = campusZones.find((z) => locA.includes(z) && locB.includes(z));
-  if (matchedZone) {
-    score += 8;
-    reasons.push(`Location proximity: Both reported near ${matchedZone.toUpperCase()}`);
+  // True Visual Matching ONLY when BOTH items actually have uploaded photos
+  const hasRealPhotos = Boolean(
+    itemA.userUploadedPhoto &&
+    itemB.userUploadedPhoto &&
+    typeof itemA.userUploadedPhoto === 'string' &&
+    typeof itemB.userUploadedPhoto === 'string' &&
+    !itemA.userUploadedPhoto.startsWith('blob:') &&
+    !itemB.userUploadedPhoto.startsWith('blob:')
+  );
+
+  const textScore = Math.min(99, Math.max(0, Math.round(score)));
+  let finalScore = textScore;
+
+  if (hasRealPhotos && visualCosinePct !== null && Number.isFinite(visualCosinePct)) {
+    finalScore = Math.round((0.55 * textScore) + (0.45 * visualCosinePct));
+    if (visualCosinePct < 35) {
+      finalScore = Math.max(0, finalScore - 10);
+    }
+    reasons.unshift(`MobileNetV2 photo cosine similarity: ${Math.round(visualCosinePct)}%`);
   }
 
-  // Visual feature vector match
-  if (itemA.iconType && itemB.iconType && itemA.iconType === itemB.iconType) {
-    score += 8;
-  }
-
-  reasons.push('Physical Custody: Central Proctor Desk (AB-1, Room 104)');
-
-  const finalScore = Math.min(98, Math.max(0, Math.round(score)));
+  finalScore = Math.min(99, Math.max(0, finalScore));
 
   // NFR-24: Operator-configurable minimum similarity threshold (default 65%)
   const isMatch = finalScore >= minThreshold;
@@ -456,6 +554,7 @@ export function computeItemSimilarity(itemA, itemB, minThreshold = 65) {
   return {
     score: finalScore,
     isMatch,
+    hasRealPhotos,
     reasons: reasons.slice(0, 3),
   };
 }
@@ -1424,6 +1523,53 @@ function App() {
     setActiveTab('browse');
   };
 
+  // Real MobileNetV2 pairwise photo cosine scores (only for item pairs where BOTH have uploaded photos)
+  const [visualPairScores, setVisualPairScores] = useState({});
+
+  useEffect(() => {
+    const lostWithPhotos = items.filter(
+      (i) => i.reportType === 'Lost' && i.userUploadedPhoto && String(i.userUploadedPhoto).includes('/api/uploads/')
+    );
+    const foundWithPhotos = items.filter(
+      (i) => i.reportType === 'Found' && i.userUploadedPhoto && String(i.userUploadedPhoto).includes('/api/uploads/')
+    );
+    if (lostWithPhotos.length === 0 || foundWithPhotos.length === 0) return;
+
+    const pairsToFetch = [];
+    lostWithPhotos.forEach((l) => {
+      foundWithPhotos.forEach((f) => {
+        const pk = `${l.id}__${f.id}`;
+        if (visualPairScores[pk] === undefined) {
+          pairsToFetch.push({
+            pairKey: pk,
+            photoA: l.userUploadedPhoto,
+            photoB: f.userUploadedPhoto,
+          });
+        }
+      });
+    });
+
+    if (pairsToFetch.length === 0) return;
+
+    let isMounted = true;
+    fetch(`${API_BASE}/api/compare-photos`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pairs: pairsToFetch.slice(0, 30) }),
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (isMounted && data?.scores && Object.keys(data.scores).length > 0) {
+          setVisualPairScores((prev) => ({ ...prev, ...data.scores }));
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      isMounted = false;
+    };
+  }, [items]);
+
   // Dynamic AI Match Pairs: For each specific item, compute ONLY top 3 matches!
   const dynamicMatches = useMemo(() => {
     const lostItems = items.filter((item) => item.reportType === 'Lost');
@@ -1448,7 +1594,9 @@ function App() {
       const candidatesForThisLost = [];
 
       foundItems.forEach((found) => {
-        const sim = computeItemSimilarity(lost, found, similarityThreshold);
+        const pk = `${lost.id}__${found.id}`;
+        const visScore = visualPairScores[pk] !== undefined ? visualPairScores[pk] : null;
+        const sim = computeItemSimilarity(lost, found, similarityThreshold, visScore);
         if (sim.isMatch) {
           candidatesForThisLost.push({
             lost,
@@ -1480,10 +1628,14 @@ function App() {
         const isUserFound = Boolean(curEmail && foundUserEmail === curEmail);
         const isDirectUserMatch = isUserLost || isUserFound;
 
+        const matchLabel = sim.hasRealPhotos
+          ? `${sim.score}% Visual + NLP Match`
+          : `${sim.score}% TF-IDF & NLP Match`;
+
         calculated.push({
           id: `LF-M${lost.id.replace('LF-', '')}-${found.id.replace('LF-', '')}`,
           score: sim.score,
-          matchType: sim.score >= 85 ? `${sim.score}% Semantic & NLP Match` : `${sim.score}% Visual Similarity`,
+          matchType: matchLabel,
           reasons: sim.reasons,
           lostItem: lost,
           foundItem: found,
@@ -1582,7 +1734,7 @@ function App() {
     });
 
     return allMatches;
-  }, [items, currentUser, similarityThreshold]);
+  }, [items, currentUser, similarityThreshold, visualPairScores]);
 
   const userDirectMatches = useMemo(() => {
     return dynamicMatches.filter((m) => m.isDirectUserMatch);

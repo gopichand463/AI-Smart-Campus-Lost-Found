@@ -66,6 +66,7 @@ extractor = None
 matcher = None
 candidate_matrix = np.empty((0, 1280), dtype=np.float32)
 candidate_metadata = []
+_uploaded_photo_vec_cache = {}
 
 # Text NLP Globals
 tfidf_model = None
@@ -336,6 +337,48 @@ async def match_image(request):
         if text_matcher is not None:
             return _run_text_fallback(str(e))
         return JSONResponse({"error": str(e)}, status_code=500)
+
+
+async def compare_item_photos(request):
+    """
+    Computes true pairwise MobileNetV2 1,280-d cosine similarity between pairs
+    of user-uploaded item photos stored in `database/uploads/`.
+    """
+    if extractor is None:
+        return JSONResponse({"status": "unavailable", "scores": {}})
+
+    try:
+        data = await request.json()
+        pairs = data.get("pairs") or []
+        scores = {}
+
+        def _get_vec(photo_ref: str):
+            if not photo_ref or "/api/uploads/" not in str(photo_ref):
+                return None
+            fn = os.path.basename(str(photo_ref).split("?")[0])
+            if fn in _uploaded_photo_vec_cache:
+                return _uploaded_photo_vec_cache[fn]
+            path = get_upload_path(fn)
+            if not path:
+                return None
+            vec = extractor.extract(path)
+            if vec is not None:
+                _uploaded_photo_vec_cache[fn] = vec
+            return vec
+
+        for pair in pairs[:30]:
+            pair_key = str(pair.get("pairKey") or "")
+            if not pair_key:
+                continue
+            va = _get_vec(pair.get("photoA"))
+            vb = _get_vec(pair.get("photoB"))
+            if va is not None and vb is not None:
+                cos = float(np.dot(va, vb))
+                scores[pair_key] = round(max(0.0, min(1.0, cos)) * 100.0, 1)
+
+        return JSONResponse({"status": "success", "scores": scores})
+    except Exception as e:
+        return JSONResponse({"error": str(e), "scores": {}}, status_code=500)
 
 
 async def match_text(request):
@@ -757,6 +800,7 @@ routes = [
     Route("/api/catalog/image/{filename}", get_catalog_image, methods=["GET"]),
     Route("/api/catalog/sample", sample_catalog, methods=["GET"]),
     Route("/api/match-image", match_image, methods=["POST"]),
+    Route("/api/compare-photos", compare_item_photos, methods=["POST"]),
     Route("/api/match-text", match_text, methods=["POST", "GET"]),
     Route("/api/predict-status", predict_status, methods=["POST", "GET"]),
 ]

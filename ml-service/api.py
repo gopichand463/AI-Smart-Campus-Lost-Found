@@ -553,23 +553,35 @@ async def post_item(request):
 
 
 async def patch_item(request):
-    """Updates an item's recovery status ('Pending' | 'Recovered' | 'Closed') with NFR-30 audit trail."""
+    """Updates an item's recoveryStatus ('Pending' | 'Recovered' | 'Closed') and/or reportType ('Lost' | 'Found') with NFR-30 audit trail."""
     try:
         item_id = request.path_params["item_id"]
         data = await request.json()
         status = data.get("recoveryStatus")
-        if status not in ("Pending", "Recovered", "Closed"):
+        report_type = data.get("reportType")
+
+        if status is None and report_type is None:
+            return JSONResponse({"error": "Provide recoveryStatus and/or reportType."}, status_code=400)
+        if status is not None and status not in ("Pending", "Recovered", "Closed"):
             return JSONResponse({"error": "Invalid recoveryStatus value."}, status_code=400)
+        if report_type is not None and report_type not in ("Lost", "Found"):
+            return JSONResponse({"error": "Invalid reportType value."}, status_code=400)
 
         actor_email = request.headers.get("x-user-email") or data.get("actorEmail") or "operator@gla.ac.in"
         actor_role = request.headers.get("x-user-role") or data.get("actorRole") or "Proctor Office Operator"
+
+        is_op = actor_role.strip().lower() in ("proctor office operator", "operator", "admin")
+        if report_type is not None and not is_op:
+            return JSONResponse({"error": "Only the Proctor Office Operator can change reportType."}, status_code=403)
+
         base_url = ""
         updated = update_item_status(
             item_id,
-            status,
+            recovery_status=status,
             base_url=base_url,
             actor_email=actor_email,
             actor_role=actor_role,
+            report_type=report_type,
         )
         if updated is None:
             return JSONResponse({"error": "Item not found."}, status_code=404)

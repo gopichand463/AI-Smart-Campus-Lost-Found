@@ -965,15 +965,34 @@ def create_item(
 
 def update_item_status(
     item_id: str,
-    recovery_status: str,
+    recovery_status: Optional[str] = None,
     base_url: str = "",
     actor_email: str = "operator@gla.ac.in",
     actor_role: str = "Proctor Office Operator",
+    report_type: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
+    updates = []
+    params: List[Any] = []
+    change_notes = []
+
+    if recovery_status is not None:
+        updates.append("recovery_status = ?")
+        params.append(recovery_status)
+        change_notes.append(f"recoveryStatus='{recovery_status}'")
+
+    if report_type is not None:
+        updates.append("report_type = ?")
+        params.append(report_type)
+        change_notes.append(f"reportType='{report_type}'")
+
+    if not updates:
+        return None
+
+    params.append(item_id)
     with _get_conn() as conn:
         cur = conn.execute(
-            "UPDATE items SET recovery_status = ? WHERE id = ?",
-            (recovery_status, item_id),
+            f"UPDATE items SET {', '.join(updates)} WHERE id = ?",
+            tuple(params),
         )
         if cur.rowcount == 0:
             return None
@@ -985,7 +1004,7 @@ def update_item_status(
         actor_email=actor_email,
         actor_role=actor_role,
         target_id=item_id,
-        details=f"Updated recoveryStatus to '{recovery_status}'",
+        details=f"Updated {', '.join(change_notes)}",
     )
     return _row_to_item(row, base_url=base_url)
 

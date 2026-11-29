@@ -1067,8 +1067,28 @@ function App() {
   };
 
   const persistItemRecoveryStatus = useCallback(
-    async (itemId, nextStatus) => {
+    async (itemId, statusOrUpdates) => {
       if (!itemId) return;
+      const updates =
+        typeof statusOrUpdates === 'string'
+          ? { recoveryStatus: statusOrUpdates }
+          : (statusOrUpdates || {});
+
+      if (!updates.recoveryStatus && !updates.reportType) return;
+
+      // If reverted to Pending, remove any stale local claim history entries for this item
+      if (updates.recoveryStatus === 'Pending') {
+        setClaimedMatchPairs((prev) => {
+          const filtered = Object.fromEntries(
+            Object.entries(prev).filter(([k]) => !k.split('__').includes(itemId))
+          );
+          try {
+            localStorage.setItem('findly_claimed_pairs', JSON.stringify(filtered));
+          } catch (e) {}
+          return filtered;
+        });
+      }
+
       try {
         const res = await fetch(`${API_BASE}/api/items/${encodeURIComponent(itemId)}`, {
           method: 'PATCH',
@@ -1077,7 +1097,7 @@ function App() {
             ...(currentUser?.email ? { 'X-User-Email': currentUser.email } : {}),
             ...(currentUser?.role ? { 'X-User-Role': currentUser.role } : {}),
           },
-          body: JSON.stringify({ recoveryStatus: nextStatus }),
+          body: JSON.stringify(updates),
         });
         if (res.ok) {
           const data = await res.json();
@@ -1094,15 +1114,28 @@ function App() {
       } catch (e) {
         // Offline fallback updates local state below
       }
-      setItems((prev) => prev.map((it) => (it.id === itemId ? { ...it, recoveryStatus: nextStatus } : it)));
-      setSelectedItemModal((prev) => (prev && prev.id === itemId ? { ...prev, recoveryStatus: nextStatus } : prev));
+      setItems((prev) => prev.map((it) => (it.id === itemId ? { ...it, ...updates } : it)));
+      setSelectedItemModal((prev) => (prev && prev.id === itemId ? { ...prev, ...updates } : prev));
     },
     [currentUser]
   );
 
   const handleOperatorStatusUpdate = async (itemId, nextStatus) => {
-    await persistItemRecoveryStatus(itemId, nextStatus);
+    await persistItemRecoveryStatus(itemId, { recoveryStatus: nextStatus });
     showToast(`Operator updated ${itemId} status to ${nextStatus} (logged in audit trail).`);
+  };
+
+  const handleOperatorItemUpdate = async (itemId, updates, summaryText = '') => {
+    await persistItemRecoveryStatus(itemId, updates);
+    const label =
+      summaryText ||
+      [
+        updates.reportType ? `type=${updates.reportType}` : '',
+        updates.recoveryStatus ? `status=${updates.recoveryStatus}` : '',
+      ]
+        .filter(Boolean)
+        .join(', ');
+    showToast(`Operator updated ${itemId} (${label}).`);
   };
 
   // Lost-owner confirmation: after clicking Verify -> "Yes, I got my item"
@@ -1157,6 +1190,7 @@ function App() {
   });
   const [retentionDays, setRetentionDays] = useState(90);
   const [showOperatorControls, setShowOperatorControls] = useState(false);
+  const [operatorItemSearch, setOperatorItemSearch] = useState('');
   const [auditLogs, setAuditLogs] = useState([]);
   const [loadingAuditLogs, setLoadingAuditLogs] = useState(false);
 
@@ -1504,10 +1538,10 @@ function App() {
     }
   };
 
-  // Filtered Items for Browse Screen (hide claimed/recovered items so they stay in My Claims only)
+  // Filtered Items for Browse Screen (hide claimed/recovered items from regular users; Operators keep full control)
   const filteredBrowseItems = useMemo(() => {
     return items.filter((item) => {
-      if (item.recoveryStatus === 'Recovered') {
+      if (!isOperator && item.recoveryStatus === 'Recovered') {
         return false;
       }
 
@@ -1539,7 +1573,7 @@ function App() {
 
       return true;
     });
-  }, [items, browseSearch, typeFilters, categoryFilters, timeFilter, sortBy]);
+  }, [items, browseSearch, typeFilters, categoryFilters, timeFilter, sortBy, isOperator]);
 
   // Paginated items (5 per page as shown in Image 2)
   const pageSize = 5;
@@ -2831,23 +2865,53 @@ function App() {
                               </div>
                             </div>
 
-                            {/* Right: Badge & View Details Link */}
-                            <div className="flex items-center justify-between sm:justify-end gap-4 sm:gap-5 shrink-0 pt-2 sm:pt-0 border-t sm:border-t-0 border-[#F0EDE6] w-full sm:w-auto">
-                              <span
-                                className={`text-[11px] font-bold uppercase tracking-wider px-2.5 py-0.5 rounded-md ${item.reportType === 'Found'
-                                  ? 'bg-[#E1EFE6] text-[#2E5F46]'
-                                  : 'bg-[#FCEAE6] text-[#C24136]'
-                                  }`}
-                              >
-                                {item.reportType}
-                              </span>
+                            {/* Right: Badge, Operator Quick Toggle & View Details Link */}
+                            <div className="flex flex-wrap items-center justify-between sm:justify-end gap-2.5 sm:gap-4 shrink-0 pt-2 sm:pt-0 border-t sm:border-t-0 border-[#F0EDE6] w-full sm:w-auto">
+                              <div className="flex items-center gap-1.5">
+                                <span
+                                  className={`text-[11px] font-bold uppercase tracking-wider px-2.5 py-0.5 rounded-md ${item.reportType === 'Found'
+                                    ? 'bg-[#E1EFE6] text-[#2E5F46]'
+                                    : 'bg-[#FCEAE6] text-[#C24136]'
+                                    }`}
+                                >
+                                  {item.reportType}
+                                </span>
+                                {item.recoveryStatus !== 'Pending' && (
+                                  <span className="text-[10.5px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-md bg-[#E1EFE6] text-[#1E3A2F] border border-[#B8DBC5]">
+                                    {item.recoveryStatus}
+                                  </span>
+                                )}
+                              </div>
 
-                              <button
-                                onClick={() => setSelectedItemModal(item)}
-                                className="text-xs font-medium text-[#1A1D1B] hover:underline"
-                              >
-                                View details
-                              </button>
+                              <div className="flex items-center gap-2.5">
+                                {isOperator && (
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      if (item.recoveryStatus === 'Recovered') {
+                                        handleOperatorItemUpdate(item.id, { recoveryStatus: 'Pending' }, 'Reopened / Pending');
+                                      } else {
+                                        handleOperatorItemUpdate(item.id, { recoveryStatus: 'Recovered' }, 'Marked Found / Recovered');
+                                      }
+                                    }}
+                                    className={`text-[11px] font-semibold px-2.5 py-1 rounded-lg border transition-colors cursor-pointer ${
+                                      item.recoveryStatus === 'Recovered'
+                                        ? 'bg-white border-[#EDEAE2] text-[#6C726D] hover:bg-[#FAF9F5]'
+                                        : 'bg-[#1E3A2F] border-[#1E3A2F] text-white hover:bg-[#162C23]'
+                                    }`}
+                                  >
+                                    {item.recoveryStatus === 'Recovered' ? 'Mark Not Found' : 'Mark Found'}
+                                  </button>
+                                )}
+
+                                <button
+                                  onClick={() => setSelectedItemModal(item)}
+                                  className="text-xs font-medium text-[#1A1D1B] hover:underline"
+                                >
+                                  View details
+                                </button>
+                              </div>
                             </div>
                           </div>
                         ))
@@ -3511,6 +3575,110 @@ function App() {
                       </div>
                     </div>
 
+                    {/* Operator Full Item Control: Control every campus item (Found/Lost & Pending/Recovered/Closed) */}
+                    {isOperator && (
+                      <div className="space-y-3 border-t border-[#EDEAE2] pt-4">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div>
+                            <span className="text-xs font-bold text-[#1A1D1B] uppercase tracking-wider flex items-center gap-1.5">
+                              <ShieldCheck className="w-4 h-4 text-[#2E5F46]" />
+                              <span>All Campus Items Control (Operator Override)</span>
+                            </span>
+                            <p className="text-[11px] text-[#6C726D] mt-0.5">
+                              Control every Lost &amp; Found record: switch Lost/Found classification or mark items Found/Recovered vs Pending.
+                            </p>
+                          </div>
+                          <input
+                            type="text"
+                            value={operatorItemSearch}
+                            onChange={(e) => setOperatorItemSearch(e.target.value)}
+                            placeholder="Filter items by title, ID, location..."
+                            className="bg-[#FAF9F5] border border-[#EDEAE2] rounded-xl px-3 py-1.5 text-xs text-[#1A1D1B] placeholder-[#9CA3AF] focus:outline-none focus:border-[#1E3A2F] w-full sm:w-64"
+                          />
+                        </div>
+
+                        <div className="max-h-72 overflow-y-auto rounded-xl border border-[#EDEAE2] divide-y divide-[#F0EDE6]">
+                          {items
+                            .filter((it) => {
+                              const q = operatorItemSearch.trim().toLowerCase();
+                              if (!q) return true;
+                              return (
+                                (it.title || '').toLowerCase().includes(q) ||
+                                (it.id || '').toLowerCase().includes(q) ||
+                                (it.location || '').toLowerCase().includes(q)
+                              );
+                            })
+                            .map((it) => (
+                              <div
+                                key={it.id}
+                                className="p-3 bg-[#FAF9F5]/60 flex flex-col lg:flex-row lg:items-center justify-between gap-3 text-xs"
+                              >
+                                <div className="min-w-0 space-y-0.5">
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <span className="font-mono text-[10.5px] text-[#6C726D]">{it.id}</span>
+                                    <span className="font-serif font-bold text-sm text-[#1A1D1B] truncate">
+                                      {it.title}
+                                    </span>
+                                    <span
+                                      className={`text-[10px] font-bold uppercase px-2 py-0.5 rounded ${
+                                        it.reportType === 'Found'
+                                          ? 'bg-[#E1EFE6] text-[#2E5F46]'
+                                          : 'bg-[#FCEAE6] text-[#C24136]'
+                                      }`}
+                                    >
+                                      {it.reportType}
+                                    </span>
+                                    <span className="text-[10px] font-semibold px-2 py-0.5 rounded bg-white border border-[#EDEAE2] text-[#1A1D1B]">
+                                      {it.recoveryStatus}
+                                    </span>
+                                  </div>
+                                  <p className="text-[11px] text-[#6C726D] truncate">
+                                    {it.location} · {it.category}
+                                  </p>
+                                </div>
+
+                                <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      handleOperatorItemUpdate(
+                                        it.id,
+                                        { reportType: it.reportType === 'Found' ? 'Lost' : 'Found' },
+                                        `type=${it.reportType === 'Found' ? 'Lost' : 'Found'}`
+                                      )
+                                    }
+                                    className="px-2.5 py-1 rounded-lg border border-[#D5E8DB] bg-white hover:bg-[#E1EFE6] text-[#1E3A2F] font-semibold text-[11px] cursor-pointer"
+                                  >
+                                    {it.reportType === 'Found' ? 'Set Lost' : 'Set Found'}
+                                  </button>
+                                  {['Pending', 'Recovered', 'Closed'].map((st) => (
+                                    <button
+                                      key={st}
+                                      type="button"
+                                      onClick={() => handleOperatorStatusUpdate(it.id, st)}
+                                      className={`px-2.5 py-1 rounded-lg font-semibold text-[11px] cursor-pointer transition-colors ${
+                                        it.recoveryStatus === st
+                                          ? 'bg-[#1E3A2F] text-white'
+                                          : 'bg-white border border-[#EDEAE2] text-[#4A4E4B] hover:bg-[#F0EDE6]'
+                                      }`}
+                                    >
+                                      {st === 'Recovered' ? 'Found ✓' : st}
+                                    </button>
+                                  ))}
+                                  <button
+                                    type="button"
+                                    onClick={() => setSelectedItemModal(it)}
+                                    className="px-2.5 py-1 rounded-lg text-[11px] font-medium text-[#2E5F46] hover:underline cursor-pointer"
+                                  >
+                                    Inspect
+                                  </button>
+                                </div>
+                              </div>
+                            ))}
+                        </div>
+                      </div>
+                    )}
+
                     {/* NFR-30: Activity Audit Trail */}
                     <div className="space-y-2">
                       <div className="flex items-center justify-between">
@@ -3815,31 +3983,63 @@ function App() {
               </div>
             )}
 
-            {/* Operator Quick Status Override Controls (Proctor Office Operator Only) */}
+            {/* Operator Quick Full Control (Proctor Office Operator Only) */}
             {isOperator && (
-              <div className="bg-[#E1EFE6]/60 border border-[#B8DBC5] rounded-xl p-3 space-y-2">
-                <div className="flex items-center justify-between text-[11px]">
+              <div className="bg-[#E1EFE6]/60 border border-[#B8DBC5] rounded-xl p-3.5 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
                   <span className="font-bold text-[#1E3A2F] uppercase tracking-wider flex items-center gap-1">
                     <ShieldCheck className="w-3.5 h-3.5" />
-                    Operator Status Control
+                    Operator Full Item Control
                   </span>
-                  <span className="font-mono text-[#2E5F46]">Current: {selectedItemModal.recoveryStatus}</span>
+                  <span className="font-mono text-[#2E5F46]">
+                    {selectedItemModal.reportType} · {selectedItemModal.recoveryStatus}
+                  </span>
                 </div>
-                <div className="flex items-center gap-2">
-                  {['Pending', 'Recovered', 'Closed'].map((st) => (
-                    <button
-                      key={st}
-                      type="button"
-                      onClick={() => handleOperatorStatusUpdate(selectedItemModal.id, st)}
-                      className={`flex-1 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
-                        selectedItemModal.recoveryStatus === st
-                          ? 'bg-[#1E3A2F] text-white shadow-xs'
-                          : 'bg-white text-[#1A1D1B] border border-[#D5E8DB] hover:bg-[#F0EDE6]'
-                      }`}
-                    >
-                      {st}
-                    </button>
-                  ))}
+
+                <div className="space-y-1">
+                  <span className="text-[10.5px] font-semibold text-[#4A4E4B] block">Item Found / Recovery Status:</span>
+                  <div className="flex items-center gap-2">
+                    {[
+                      { value: 'Pending', label: 'Pending (Not Found)' },
+                      { value: 'Recovered', label: 'Found / Recovered' },
+                      { value: 'Closed', label: 'Closed' },
+                    ].map((opt) => (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        onClick={() => handleOperatorStatusUpdate(selectedItemModal.id, opt.value)}
+                        className={`flex-1 py-1.5 px-2 rounded-lg text-[11px] font-semibold transition-all cursor-pointer ${
+                          selectedItemModal.recoveryStatus === opt.value
+                            ? 'bg-[#1E3A2F] text-white shadow-xs'
+                            : 'bg-white text-[#1A1D1B] border border-[#D5E8DB] hover:bg-[#F0EDE6]'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="space-y-1">
+                  <span className="text-[10.5px] font-semibold text-[#4A4E4B] block">Report Type (Lost vs Found):</span>
+                  <div className="flex items-center gap-2">
+                    {['Lost', 'Found'].map((tp) => (
+                      <button
+                        key={tp}
+                        type="button"
+                        onClick={() =>
+                          handleOperatorItemUpdate(selectedItemModal.id, { reportType: tp }, `type=${tp}`)
+                        }
+                        className={`flex-1 py-1.5 rounded-lg text-[11px] font-semibold transition-all cursor-pointer ${
+                          selectedItemModal.reportType === tp
+                            ? 'bg-[#1E3A2F] text-white shadow-xs'
+                            : 'bg-white text-[#1A1D1B] border border-[#D5E8DB] hover:bg-[#F0EDE6]'
+                        }`}
+                      >
+                        Mark Report as {tp}
+                      </button>
+                    ))}
+                  </div>
                 </div>
               </div>
             )}

@@ -881,6 +881,14 @@ function App() {
   const [showSignInModal, setShowSignInModal] = useState(false);
   const [authModalMode, setAuthModalMode] = useState('signin'); // 'signin' | 'register'
   const [activeClaimModal, setActiveClaimModal] = useState(null);
+  const [claimedMatchPairs, setClaimedMatchPairs] = useState(() => {
+    try {
+      const saved = localStorage.getItem('findly_claimed_pairs');
+      return saved ? JSON.parse(saved) : {};
+    } catch (e) {
+      return {};
+    }
+  });
   const [claimsFilter, setClaimsFilter] = useState(() => sessionStorage.getItem('findly_claims_filter') || 'all'); // 'all' | 'my'
 
   useEffect(() => {
@@ -1051,33 +1059,88 @@ function App() {
     }
   };
 
-  const handleOperatorStatusUpdate = async (itemId, nextStatus) => {
-    try {
-      const res = await fetch(`${API_BASE}/api/items/${encodeURIComponent(itemId)}`, {
-        method: 'PATCH',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(currentUser?.email ? { 'X-User-Email': currentUser.email } : {}),
-          ...(currentUser?.role ? { 'X-User-Role': currentUser.role } : {}),
-        },
-        body: JSON.stringify({ recoveryStatus: nextStatus }),
-      });
-      if (res.ok) {
-        const data = await res.json();
-        if (data?.item) {
-          setItems((prev) => prev.map((it) => (it.id === itemId ? { ...it, ...data.item } : it)));
-          setSelectedItemModal((prev) => (prev && prev.id === itemId ? { ...prev, ...data.item } : prev));
+  const persistItemRecoveryStatus = useCallback(
+    async (itemId, nextStatus) => {
+      if (!itemId) return;
+      try {
+        const res = await fetch(`${API_BASE}/api/items/${encodeURIComponent(itemId)}`, {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(currentUser?.email ? { 'X-User-Email': currentUser.email } : {}),
+            ...(currentUser?.role ? { 'X-User-Role': currentUser.role } : {}),
+          },
+          body: JSON.stringify({ recoveryStatus: nextStatus }),
+        });
+        if (res.ok) {
+          const data = await res.json();
+          if (data?.item) {
+            const normalized = {
+              ...data.item,
+              userUploadedPhoto: resolveMediaUrl(data.item.userUploadedPhoto),
+            };
+            setItems((prev) => prev.map((it) => (it.id === itemId ? { ...it, ...normalized } : it)));
+            setSelectedItemModal((prev) => (prev && prev.id === itemId ? { ...prev, ...normalized } : prev));
+            return;
+          }
         }
-      } else {
-        setItems((prev) => prev.map((it) => (it.id === itemId ? { ...it, recoveryStatus: nextStatus } : it)));
-        setSelectedItemModal((prev) => (prev && prev.id === itemId ? { ...prev, recoveryStatus: nextStatus } : prev));
+      } catch (e) {
+        // Offline fallback updates local state below
       }
-      showToast(`Operator updated ${itemId} status to ${nextStatus} (logged in audit trail).`);
-    } catch (e) {
       setItems((prev) => prev.map((it) => (it.id === itemId ? { ...it, recoveryStatus: nextStatus } : it)));
       setSelectedItemModal((prev) => (prev && prev.id === itemId ? { ...prev, recoveryStatus: nextStatus } : prev));
-      showToast(`Updated ${itemId} status locally to ${nextStatus}.`);
-    }
+    },
+    [currentUser]
+  );
+
+  const handleOperatorStatusUpdate = async (itemId, nextStatus) => {
+    await persistItemRecoveryStatus(itemId, nextStatus);
+    showToast(`Operator updated ${itemId} status to ${nextStatus} (logged in audit trail).`);
+  };
+
+  // Lost-owner confirmation: after clicking Verify -> "Yes, I got my item"
+  const handleConfirmItemReceived = async (targetPair) => {
+    if (!targetPair) return;
+    const lostId = targetPair.lostItem?.id;
+    const foundId = targetPair.foundItem?.id;
+    const claimCode = `CLM-${Math.floor(1000 + Math.random() * 9000)}`;
+    const pairKey = `${lostId}__${foundId}`;
+
+    const nextClaimed = {
+      ...claimedMatchPairs,
+      [pairKey]: {
+        claimCode,
+        claimedBy: currentUser?.email || 'student@gla.ac.in',
+        confirmedAt: new Date().toISOString(),
+      },
+    };
+    setClaimedMatchPairs(nextClaimed);
+    try {
+      localStorage.setItem('findly_claimed_pairs', JSON.stringify(nextClaimed));
+    } catch (e) {}
+
+    setActiveClaimModal(null);
+
+    await Promise.all([
+      lostId ? persistItemRecoveryStatus(lostId, 'Recovered') : Promise.resolve(),
+      foundId ? persistItemRecoveryStatus(foundId, 'Recovered') : Promise.resolve(),
+    ]);
+
+    fetch(`${API_BASE}/api/audit-logs`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(currentUser?.email ? { 'X-User-Email': currentUser.email } : {}),
+        ...(currentUser?.role ? { 'X-User-Role': currentUser.role } : {}),
+      },
+      body: JSON.stringify({
+        action: 'CLAIM_RECEIVED_CONFIRMED',
+        targetId: foundId || lostId || claimCode,
+        details: `Lost owner confirmed item received (${claimCode}) for ${targetPair?.lostItem?.title || 'item'} (${lostId} <-> ${foundId}); disabled in Browse items.`,
+      }),
+    }).catch(() => {});
+
+    showToast(`Confirmed item received (${claimCode})! Removed from Browse items and saved in My Claims.`);
   };
 
   // NFR-24, NFR-28, NFR-30: Operator Threshold, Retention & Audit Trail states
@@ -1434,9 +1497,13 @@ function App() {
     }
   };
 
-  // Filtered Items for Browse Screen
+  // Filtered Items for Browse Screen (hide claimed/recovered items so they stay in My Claims only)
   const filteredBrowseItems = useMemo(() => {
     return items.filter((item) => {
+      if (item.recoveryStatus === 'Recovered') {
+        return false;
+      }
+
       // Search keyword
       const query = browseSearch.toLowerCase().trim();
       if (query) {
@@ -1700,23 +1767,53 @@ function App() {
     const calculated = [];
     const seenPairs = new Set();
 
-    // Deduplicate lost items by title, category, and user so multiple submissions don't duplicate
+    // Deduplicate lost items by title, category, user, and recoveryStatus so active & claimed stay distinct
     const uniqueLostItems = [];
     const seenLostSignatures = new Set();
     lostItems.forEach((lost) => {
-      const sig = `${(lost.title || '').trim().toLowerCase()}__${(lost.reportedBy || '').toLowerCase()}__${lost.category}`;
+      const sig = `${(lost.title || '').trim().toLowerCase()}__${(lost.reportedBy || '').toLowerCase()}__${lost.category}__${lost.recoveryStatus || 'Pending'}`;
       if (!seenLostSignatures.has(sig)) {
         seenLostSignatures.add(sig);
         uniqueLostItems.push(lost);
       }
     });
 
+    const curEmail = currentUser ? currentUser.email.toLowerCase() : '';
+
     // For EACH specific lost item, compute candidates and keep ONLY TOP 3!
     uniqueLostItems.forEach((lost) => {
+      const lostRecovered = lost.recoveryStatus === 'Recovered';
+      const lostUserEmail = (lost.reportedBy || '').toLowerCase();
+      const isUserLost = Boolean(
+        curEmail && (
+          lostUserEmail === curEmail ||
+          (!lost.reportedBy && (lost.title.toLowerCase().includes('charger') || lost.category.toLowerCase().includes('electronics')))
+        )
+      );
+
+      // Claimed/recovered items should remain visible ONLY in the Lost owner's My Claims
+      if (lostRecovered && !isUserLost) {
+        return;
+      }
+
       const candidatesForThisLost = [];
 
       foundItems.forEach((found) => {
+        const foundRecovered = found.recoveryStatus === 'Recovered';
         const pk = `${lost.id}__${found.id}`;
+
+        // Active pairs require both Pending/unrecovered; claimed history requires both Recovered & owner match
+        if (lostRecovered || foundRecovered) {
+          if (!(lostRecovered && foundRecovered && isUserLost)) {
+            return;
+          }
+          // If this lost ID has an explicit claimed pair recorded, only show that exact matched found item
+          const hasExplicitForLost = Object.keys(claimedMatchPairs).some((k) => k.startsWith(`${lost.id}__`));
+          if (hasExplicitForLost && !claimedMatchPairs[pk]) {
+            return;
+          }
+        }
+
         const visScore = visualPairScores[pk] !== undefined ? visualPairScores[pk] : null;
         const sim = computeItemSimilarity(lost, found, similarityThreshold, visScore);
         if (sim.isMatch) {
@@ -1737,18 +1834,13 @@ function App() {
         if (seenPairs.has(pairKey)) return;
         seenPairs.add(pairKey);
 
-        const lostUserEmail = (lost.reportedBy || '').toLowerCase();
         const foundUserEmail = (found.reportedBy || '').toLowerCase();
-        const curEmail = currentUser ? currentUser.email.toLowerCase() : '';
-
-        const isUserLost = Boolean(
-          curEmail && (
-            lostUserEmail === curEmail ||
-            (!lost.reportedBy && (lost.title.toLowerCase().includes('charger') || lost.category.toLowerCase().includes('electronics')))
-          )
-        );
         const isUserFound = Boolean(curEmail && foundUserEmail === curEmail);
         const isDirectUserMatch = isUserLost || isUserFound;
+        const isRecoveredClaim = Boolean(
+          (lost.recoveryStatus === 'Recovered' && found.recoveryStatus === 'Recovered') ||
+          claimedMatchPairs[pairKey]
+        );
 
         const matchLabel = sim.hasRealPhotos
           ? `${sim.score}% Visual + NLP Match`
@@ -1763,6 +1855,8 @@ function App() {
           foundItem: found,
           isDirectUserMatch,
           userSide: isUserLost ? 'lost' : (isUserFound ? 'found' : null),
+          isRecoveredClaim,
+          claimRecord: claimedMatchPairs[pairKey] || null,
         });
       });
     });
@@ -1856,11 +1950,15 @@ function App() {
     });
 
     return allMatches;
-  }, [items, currentUser, similarityThreshold, visualPairScores]);
+  }, [items, currentUser, similarityThreshold, visualPairScores, claimedMatchPairs]);
 
   const userDirectMatches = useMemo(() => {
     return dynamicMatches.filter((m) => m.isDirectUserMatch);
   }, [dynamicMatches]);
+
+  const activeUserMatches = useMemo(() => {
+    return userDirectMatches.filter((m) => !m.isRecoveredClaim);
+  }, [userDirectMatches]);
 
   const currentUserLostItems = useMemo(() => {
     if (!currentUser) return [];
@@ -1868,6 +1966,7 @@ function App() {
     return items.filter(
       (it) =>
         it.reportType === 'Lost' &&
+        it.recoveryStatus !== 'Recovered' &&
         (it.reportedBy?.toLowerCase() === curEmail ||
           (!it.reportedBy && (it.title.toLowerCase().includes('charger') || it.title.toLowerCase().includes('asus'))))
     );
@@ -1880,11 +1979,11 @@ function App() {
     return dynamicMatches;
   }, [claimsFilter, dynamicMatches, userDirectMatches]);
 
-  // NFR-26: Notification Reliability — trigger match alert only once per unique match pair
+  // NFR-26: Notification Reliability — trigger match alert only once per unique active match pair
   useEffect(() => {
-    if (!currentUser || userDirectMatches.length === 0) return;
+    if (!currentUser || activeUserMatches.length === 0) return;
 
-    const unseen = userDirectMatches.filter((m) => {
+    const unseen = activeUserMatches.filter((m) => {
       const key = `${currentUser.email.toLowerCase()}::${m.lostItem.id}::${m.foundItem.id}`;
       return !notifiedMatchKeysRef.current.has(key);
     });
@@ -3252,8 +3351,8 @@ function App() {
                   </button>
                 </div>
 
-                {/* Live AI Match Alert Banner (When user has matching belongings) */}
-                {userDirectMatches.length > 0 && (
+                {/* Live AI Match Alert Banner (When user has active unclaimed matching belongings) */}
+                {activeUserMatches.length > 0 && (
                   <div className="bg-[#E1EFE6] border-2 border-[#2E5F46]/20 rounded-2xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-xs animate-in fade-in">
                     <div className="flex items-start sm:items-center gap-3.5">
                       <div className="w-10 h-10 rounded-full bg-[#1E3A2F] text-[#86EFAC] flex items-center justify-center shrink-0 shadow-xs">
@@ -3267,7 +3366,7 @@ function App() {
                           </h3>
                         </div>
                         <p className="text-xs text-[#2E5F46] mt-0.5">
-                          We detected {userDirectMatches.length} high-confidence matching candidate pair{userDirectMatches.length > 1 ? 's' : ''} for your account (<span className="font-mono font-semibold">{currentUser ? currentUser.email : 'active user'}</span>). Compare details and claim your item below.
+                          We detected {activeUserMatches.length} high-confidence matching candidate pair{activeUserMatches.length > 1 ? 's' : ''} for your account (<span className="font-mono font-semibold">{currentUser ? currentUser.email : 'active user'}</span>). Compare details and claim your item below.
                         </p>
                       </div>
                     </div>
@@ -3578,13 +3677,35 @@ function App() {
                           ))}
                         </div>
 
-                        <button
-                          onClick={() => setActiveClaimModal(match)}
-                          className="w-full bg-[#1E3A2F] hover:bg-[#162C23] text-white text-xs font-medium py-2.5 rounded-xl transition-colors shadow-xs flex items-center justify-center gap-1.5"
-                        >
-                          <ShieldCheck className="w-4 h-4 text-[#86EFAC]" />
-                          Verify &amp; Claim Item at Proctor Desk
-                        </button>
+                        {match.isRecoveredClaim ? (
+                          <div className="w-full bg-[#E1EFE6] border border-[#B8DBC5] text-[#1E3A2F] text-xs font-semibold py-2.5 px-3 rounded-xl flex items-center justify-center gap-1.5 text-center">
+                            <CheckCircle2 className="w-4 h-4 text-[#2E5F46] shrink-0" />
+                            <span>
+                              Item Received &amp; Verified{match.claimRecord?.claimCode ? ` (${match.claimRecord.claimCode})` : ''} · Saved in My Claims Only
+                            </span>
+                          </div>
+                        ) : match.userSide === 'lost' ? (
+                          <button
+                            onClick={() => setActiveClaimModal(match)}
+                            className="w-full bg-[#1E3A2F] hover:bg-[#162C23] text-white text-xs font-medium py-2.5 px-3 rounded-xl transition-colors shadow-xs flex items-center justify-center gap-1.5 cursor-pointer"
+                          >
+                            <ShieldCheck className="w-4 h-4 text-[#86EFAC] shrink-0" />
+                            <span>Verify &amp; Claim Item at Proctor Desk</span>
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled
+                            className="w-full bg-[#FAF9F5] border border-[#EDEAE2] text-[#9CA3AF] text-xs font-medium py-2.5 px-3 rounded-xl flex items-center justify-center gap-1.5 cursor-not-allowed"
+                          >
+                            <Lock className="w-3.5 h-3.5 shrink-0" />
+                            <span>
+                              {match.userSide === 'found'
+                                ? 'Awaiting Lost Item Owner Verification'
+                                : 'Only Lost Item Owner Can Verify'}
+                            </span>
+                          </button>
+                        )}
                       </div>
                     ))}
                   </div>
@@ -3829,39 +3950,36 @@ function App() {
               </p>
             </div>
 
-            {/* Modal Actions */}
-            <div className="flex items-center justify-end gap-3 pt-2">
-              <button
-                onClick={() => setActiveClaimModal(null)}
-                className="bg-[#FAF9F5] border border-[#EDEAE2] text-[#1A1D1B] text-xs font-medium px-4 py-2.5 rounded-xl hover:bg-[#F0EDE6]"
-              >
-                Close
-              </button>
-              <button
-                onClick={() => {
-                  const claimCode = `CLM-${Math.floor(1000 + Math.random() * 9000)}`;
-                  const targetPair = activeClaimModal;
-                  setActiveClaimModal(null);
-                  fetch(`${API_BASE}/api/audit-logs`, {
-                    method: 'POST',
-                    headers: {
-                      'Content-Type': 'application/json',
-                      ...(currentUser?.email ? { 'X-User-Email': currentUser.email } : {}),
-                      ...(currentUser?.role ? { 'X-User-Role': currentUser.role } : {}),
-                    },
-                    body: JSON.stringify({
-                      action: 'CLAIM_CONFIRMED',
-                      targetId: targetPair?.foundItem?.id || claimCode,
-                      details: `Official claim slip ${claimCode} logged for ${targetPair?.foundItem?.title || 'item'} (${targetPair?.matchType || ''})`,
-                    }),
-                  }).catch(() => {});
-                  showToast(`Claim slip ${claimCode} confirmed! Present ticket at Proctor Desk AB-1 Room 104.`);
-                }}
-                className="bg-[#1E3A2F] hover:bg-[#162C23] text-white text-xs font-semibold px-5 py-2.5 rounded-xl transition-colors shadow-xs flex items-center gap-1.5"
-              >
-                <Check className="w-4 h-4 text-[#86EFAC]" />
-                Confirm &amp; Log Official Claim
-              </button>
+            {/* Verification Question: Got the item or not? */}
+            <div className="bg-[#E1EFE6]/60 border border-[#B8DBC5] rounded-2xl p-4 space-y-3">
+              <div className="space-y-1">
+                <h4 className="font-serif font-bold text-base text-[#1A1D1B]">
+                  Did you get your item back?
+                </h4>
+                <p className="text-xs text-[#525753]">
+                  Tap <strong>Yes</strong> once you have verified and received your item from the Proctor Desk. This will disable the listing in Browse items and keep it in your My Claims history only.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center justify-end gap-2.5 pt-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveClaimModal(null);
+                    showToast('Verification kept open. Visit Central Proctor Desk AB-1 Room 104 to collect your item.');
+                  }}
+                  className="bg-white border border-[#EDEAE2] text-[#6C726D] hover:text-[#1A1D1B] text-xs font-semibold px-4 py-2.5 rounded-xl hover:bg-[#FAF9F5] cursor-pointer"
+                >
+                  No, Not Yet
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleConfirmItemReceived(activeClaimModal)}
+                  className="bg-[#1E3A2F] hover:bg-[#162C23] text-white text-xs font-semibold px-5 py-2.5 rounded-xl transition-colors shadow-xs flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Check className="w-4 h-4 text-[#86EFAC]" />
+                  <span>Yes, I Got the Item</span>
+                </button>
+              </div>
             </div>
           </div>
         </div>

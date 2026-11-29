@@ -18,7 +18,8 @@ import numpy as np
 import uvicorn
 from starlette.applications import Starlette
 from starlette.responses import JSONResponse, FileResponse, Response, HTMLResponse
-from starlette.routing import Route
+from starlette.routing import Route, Mount
+from starlette.staticfiles import StaticFiles
 from starlette.middleware import Middleware
 from starlette.middleware.cors import CORSMiddleware
 
@@ -34,10 +35,12 @@ from text_matching.word2vec_model import CampusWord2Vec
 from text_matching.matcher import TextMatcher
 from storage_db import (
     init_db,
+    get_storage_backend,
     list_items,
     create_item,
     update_item_status,
     get_upload_path,
+    get_upload_bytes,
     register_user,
     authenticate_user,
     authenticate_operator,
@@ -54,6 +57,7 @@ from storage_db import (
 
 # Paths
 PROJECT_ROOT = os.path.dirname(BASE_DIR)
+FRONTEND_DIST_DIR = os.path.join(PROJECT_ROOT, "frontend", "dist")
 DATA_IMAGES_DIR = os.path.join(PROJECT_ROOT, "data", "images")
 CATALOG_IMAGES_DIR = os.path.join(DATA_IMAGES_DIR, "train", "images")
 INDEX_PATH = os.path.join(BASE_DIR, "models", "catalog_index.npz")
@@ -81,21 +85,27 @@ def load_resources():
     global extractor, matcher, candidate_matrix, candidate_metadata
     global tfidf_model, w2v_model, text_matcher, catalog_tfidf_matrix, catalog_w2v_matrix, text_catalog_metadata
 
-    # 0. Initialize Persistent SQLite Database, Retention Cleanup & Settings
+    # 0. Initialize Persistent Database (Neon PostgreSQL or SQLite), Retention Cleanup & Settings
     init_db()
     cleanup_res = cleanup_expired_records()
     active_settings = get_settings()
+    db_backend = get_storage_backend()
     print(
-        f"[OK] SQLite initialized | Retention cleanup: {cleanup_res['removedCount']} expired removed | Similarity threshold: {active_settings['minSimilarityPercent']}%"
+        f"[OK] {db_backend} initialized | Retention cleanup: {cleanup_res['removedCount']} expired removed | Similarity threshold: {active_settings['minSimilarityPercent']}%"
     )
 
-    # 1. Vision Engine
-    print("[*] Initializing MobileNetV2 Feature Extractor...")
-    try:
-        extractor = ImageEmbeddingExtractor(model_name="mobilenet_v2")
-    except Exception as vision_err:
-        print(f"[WARN] MobileNetV2 unavailable ({vision_err}). NLP Text fallback remains active.")
+    # 1. Vision Engine (optional DISABLE_VISION_MODEL=1 for ultra-low-memory free cloud instances)
+    disable_vision = os.environ.get("DISABLE_VISION_MODEL", "").strip().lower() in ("1", "true", "yes")
+    if disable_vision:
+        print("[INFO] DISABLE_VISION_MODEL=1 enabled; skipping MobileNetV2 weights to conserve RAM. NLP fallback active.")
         extractor = None
+    else:
+        print("[*] Initializing MobileNetV2 Feature Extractor...")
+        try:
+            extractor = ImageEmbeddingExtractor(model_name="mobilenet_v2")
+        except Exception as vision_err:
+            print(f"[WARN] MobileNetV2 unavailable ({vision_err}). NLP Text fallback remains active.")
+            extractor = None
     matcher = ImageMatcher(threshold=active_settings["minSimilarityCosine"])
 
     if os.path.exists(INDEX_PATH):
@@ -139,7 +149,11 @@ def load_resources():
 
 
 async def root_index(request):
-    """HTML Welcome & Service Status Page."""
+    """Serves built React SPA when present (Render unified deploy), otherwise API status page."""
+    spa_index = os.path.join(FRONTEND_DIST_DIR, "index.html")
+    if os.path.isfile(spa_index):
+        return FileResponse(spa_index, media_type="text/html")
+
     html_content = f"""
     <!DOCTYPE html>
     <html>
@@ -199,6 +213,7 @@ async def health(request):
     return JSONResponse({
         "status": "online",
         "service": "Smart Campus Multi-Modal AI API",
+        "database": get_storage_backend(),
         "vision": {
             "model": "MobileNetV2",
             "embedding_dim": 1280,
@@ -358,10 +373,11 @@ async def compare_item_photos(request):
             fn = os.path.basename(str(photo_ref).split("?")[0])
             if fn in _uploaded_photo_vec_cache:
                 return _uploaded_photo_vec_cache[fn]
-            path = get_upload_path(fn)
-            if not path:
+            upload_data = get_upload_bytes(fn)
+            if not upload_data:
                 return None
-            vec = extractor.extract(path)
+            raw_bytes, _ = upload_data
+            vec = extractor.extract(raw_bytes)
             if vec is not None:
                 _uploaded_photo_vec_cache[fn] = vec
             return vec
@@ -563,22 +579,18 @@ async def patch_item(request):
 
 
 async def serve_uploaded_image(request):
-    """Serves a user-uploaded item photo stored in `database/uploads/`."""
+    """Serves a user-uploaded item photo from local disk or Neon PostgreSQL."""
     filename = request.path_params["filename"]
-    path = get_upload_path(filename)
-    if not path:
+    upload_data = get_upload_bytes(filename)
+    if not upload_data:
         return JSONResponse({"error": "Uploaded image not found"}, status_code=404)
 
-    lower = filename.lower()
-    if lower.endswith(".png"):
-        media_type = "image/png"
-    elif lower.endswith(".webp"):
-        media_type = "image/webp"
-    elif lower.endswith(".gif"):
-        media_type = "image/gif"
-    else:
-        media_type = "image/jpeg"
-    return FileResponse(path, media_type=media_type)
+    raw_bytes, media_type = upload_data
+    return Response(
+        content=raw_bytes,
+        media_type=media_type,
+        headers={"Cache-Control": "public, max-age=604800"},
+    )
 
 
 async def auth_register(request):
@@ -778,6 +790,23 @@ async def lifespan(app):
         task.cancel()
 
 
+async def spa_fallback(request):
+    """Serves static files from frontend/dist or SPA index.html for non-API routes."""
+    if request.url.path.startswith("/api/"):
+        return JSONResponse({"error": "API endpoint not found"}, status_code=404)
+
+    rel_path = request.path_params.get("path", "").lstrip("/")
+    if rel_path and os.path.isdir(FRONTEND_DIST_DIR):
+        candidate = os.path.normpath(os.path.join(FRONTEND_DIST_DIR, rel_path))
+        if candidate.startswith(os.path.normpath(FRONTEND_DIST_DIR)) and os.path.isfile(candidate):
+            return FileResponse(candidate)
+
+    spa_index = os.path.join(FRONTEND_DIST_DIR, "index.html")
+    if os.path.isfile(spa_index):
+        return FileResponse(spa_index, media_type="text/html")
+    return JSONResponse({"error": "Not found"}, status_code=404)
+
+
 # Routes
 routes = [
     Route("/", root_index, methods=["GET"]),
@@ -806,6 +835,11 @@ routes = [
     Route("/api/predict-status", predict_status, methods=["POST", "GET"]),
 ]
 
+assets_dir = os.path.join(FRONTEND_DIST_DIR, "assets")
+if os.path.isdir(assets_dir):
+    routes.append(Mount("/assets", app=StaticFiles(directory=assets_dir), name="assets"))
+routes.append(Route("/{path:path}", spa_fallback, methods=["GET"]))
+
 # CORS Middleware
 middleware = [
     Middleware(
@@ -823,4 +857,6 @@ load_resources()
 
 
 if __name__ == "__main__":
-    uvicorn.run(app, host="127.0.0.1", port=8000)
+    port = int(os.environ.get("PORT", "8000"))
+    host = os.environ.get("HOST", "0.0.0.0" if os.environ.get("PORT") else "127.0.0.1")
+    uvicorn.run(app, host=host, port=port)

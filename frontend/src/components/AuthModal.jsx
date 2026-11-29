@@ -4,13 +4,20 @@ import {
   User, Eye, EyeOff, Building2, ArrowRight
 } from 'lucide-react';
 
-const API_BASE =
-  typeof window !== 'undefined' && window.location.port === '5173'
+const ENV_API_BASE = (import.meta.env?.VITE_API_BASE || '').trim().replace(/\/$/, '');
+const API_BASE = ENV_API_BASE
+  ? ENV_API_BASE
+  : typeof window !== 'undefined' &&
+      (window.location.port === '5173' ||
+        (window.location.hostname &&
+          window.location.hostname !== 'localhost' &&
+          window.location.hostname !== '127.0.0.1' &&
+          (!window.location.port || window.location.port === '80' || window.location.port === '443')))
     ? ''
     : typeof window !== 'undefined' &&
-      window.location.hostname &&
-      window.location.hostname !== 'localhost' &&
-      window.location.hostname !== '127.0.0.1'
+        window.location.hostname &&
+        window.location.hostname !== 'localhost' &&
+        window.location.hostname !== '127.0.0.1'
       ? `http://${window.location.hostname}:8000`
       : 'http://127.0.0.1:8000';
 

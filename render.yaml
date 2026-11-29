@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: findly-smart-campus
+    runtime: python
+    plan: free
+    region: singapore
+    healthCheckPath: /api/health
+    buildCommand: cd frontend && npm ci && npm run build && cd .. && pip install --upgrade pip && pip install -r ml-service/requirements.txt
+    startCommand: uvicorn api:app --app-dir ml-service --host 0.0.0.0 --port $PORT --workers 1
+    envVars:
+      - key: DATABASE_URL
+        sync: false
+      - key: PYTHON_VERSION
+        value: 3.12.8
+      - key: DISABLE_VISION_MODEL
+        value: "0"

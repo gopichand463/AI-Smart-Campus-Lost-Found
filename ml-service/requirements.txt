@@ -1,0 +1,12 @@
+--extra-index-url https://download.pytorch.org/whl/cpu
+starlette>=0.41.0
+uvicorn[standard]>=0.32.0
+python-multipart>=0.0.18
+numpy>=2.0.0
+pandas>=2.2.0
+scikit-learn>=1.6.0
+joblib>=1.4.0
+pillow>=11.0.0
+psycopg[binary]>=3.2.0
+torch>=2.4.0
+torchvision>=0.19.0

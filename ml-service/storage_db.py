@@ -1,7 +1,11 @@
 """
-Persistent SQLite & Local File Storage for Smart Campus Lost & Found.
+Persistent Storage for Smart Campus Lost & Found (Neon PostgreSQL + SQLite fallback).
 Implements:
-- NFR-23: EXIF/XMP/ICC image metadata stripping before saving uploads to disk
+- Dual-database engine: uses Neon PostgreSQL when `DATABASE_URL` (or `NEON_DATABASE_URL`)
+  is configured, and SQLite locally when unset.
+- Persistent uploaded photo storage (`uploaded_images` table + local disk mirror) so images
+  survive stateless cloud restarts (Render).
+- NFR-23: EXIF/XMP/ICC image metadata stripping before saving uploads
 - NFR-24: Persistent similarity threshold configuration (`system_settings`)
 - NFR-26: Notification deduplication (`sent_notifications`)
 - NFR-28: Automatic retention cleanup (`cleanup_expired_records`)
@@ -19,6 +23,15 @@ import sqlite3
 from typing import Optional, Dict, Any, List, Tuple
 
 try:
+    import psycopg
+    from psycopg.rows import dict_row
+    HAS_PSYCOPG = True
+except ImportError:
+    psycopg = None
+    dict_row = None
+    HAS_PSYCOPG = False
+
+try:
     from PIL import Image, ImageOps
     HAS_PIL = True
 except ImportError:
@@ -29,6 +42,12 @@ PROJECT_ROOT = os.path.dirname(BASE_DIR)
 DATABASE_DIR = os.path.join(PROJECT_ROOT, "database")
 DB_PATH = os.path.join(DATABASE_DIR, "smart_campus.db")
 UPLOADS_DIR = os.path.join(DATABASE_DIR, "uploads")
+
+_RAW_DB_URL = (os.environ.get("DATABASE_URL") or os.environ.get("NEON_DATABASE_URL") or "").strip()
+if _RAW_DB_URL.startswith("postgres://"):
+    _RAW_DB_URL = "postgresql://" + _RAW_DB_URL[len("postgres://"):]
+DATABASE_URL = _RAW_DB_URL
+IS_POSTGRES = bool(DATABASE_URL)
 
 ALLOWED_IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB
@@ -188,10 +207,50 @@ DEFAULT_SEED_ITEMS = [
 ]
 
 
-def _get_conn() -> sqlite3.Connection:
+class _CompatConn:
+    """Unified connection wrapper supporting Neon PostgreSQL (psycopg) and SQLite cleanly."""
+
+    def __init__(self, raw_conn, is_postgres: bool):
+        self._conn = raw_conn
+        self._is_pg = is_postgres
+
+    def execute(self, sql: str, params=()):
+        adapted = sql.replace("?", "%s") if self._is_pg else sql
+        return self._conn.execute(adapted, tuple(params) if isinstance(params, list) else params)
+
+    def commit(self):
+        self._conn.commit()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        try:
+            if exc_type is not None:
+                self._conn.rollback()
+            else:
+                self._conn.commit()
+        finally:
+            self._conn.close()
+
+
+def _get_conn() -> _CompatConn:
+    if IS_POSTGRES:
+        if not HAS_PSYCOPG:
+            raise RuntimeError(
+                "DATABASE_URL is set for PostgreSQL/Neon, but `psycopg` is not installed. Add `psycopg[binary]`."
+            )
+        pg_conn = psycopg.connect(DATABASE_URL, row_factory=dict_row, connect_timeout=15)
+        return _CompatConn(pg_conn, is_postgres=True)
+
+    os.makedirs(DATABASE_DIR, exist_ok=True)
     conn = sqlite3.connect(DB_PATH, timeout=15)
     conn.row_factory = sqlite3.Row
-    return conn
+    return _CompatConn(conn, is_postgres=False)
+
+
+def get_storage_backend() -> str:
+    return "neon_postgres" if IS_POSTGRES else "sqlite"
 
 
 def _hash_password(password: str, salt: Optional[bytes] = None) -> str:
@@ -303,14 +362,15 @@ def log_audit_event(
     now = time.time()
     clean_actor = (actor_email or "system@gla.ac.in").strip().lower()
     with _get_conn() as conn:
-        cur = conn.execute(
+        row = conn.execute(
             """
             INSERT INTO audit_logs (timestamp, actor_email, actor_role, action, target_id, details)
             VALUES (?, ?, ?, ?, ?, ?)
+            RETURNING log_id
             """,
             (now, clean_actor, actor_role or "User", action, target_id, details),
-        )
-        log_id = cur.lastrowid
+        ).fetchone()
+        log_id = row["log_id"] if row else None
         conn.commit()
     return {
         "logId": log_id,
@@ -346,13 +406,18 @@ def list_audit_logs(limit: int = 50) -> List[Dict[str, Any]]:
 
 
 def init_db() -> None:
-    """Initializes SQLite tables, default settings, uploads directory, and seed items."""
-    os.makedirs(DATABASE_DIR, exist_ok=True)
+    """Initializes database tables (Neon PostgreSQL or SQLite), settings, uploads, and seed items."""
+    if not IS_POSTGRES:
+        os.makedirs(DATABASE_DIR, exist_ok=True)
     os.makedirs(UPLOADS_DIR, exist_ok=True)
+
+    pk_auto = "SERIAL PRIMARY KEY" if IS_POSTGRES else "INTEGER PRIMARY KEY AUTOINCREMENT"
+    real_type = "DOUBLE PRECISION" if IS_POSTGRES else "REAL"
+    blob_type = "BYTEA" if IS_POSTGRES else "BLOB"
 
     with _get_conn() as conn:
         conn.execute(
-            """
+            f"""
             CREATE TABLE IF NOT EXISTS items (
                 id TEXT PRIMARY KEY,
                 title TEXT NOT NULL,
@@ -369,7 +434,7 @@ def init_db() -> None:
                 distinguishing_features TEXT,
                 confidence INTEGER DEFAULT 84,
                 predicted_turnaround TEXT,
-                avg_found_days REAL,
+                avg_found_days {real_type},
                 target_date TEXT,
                 historical_benchmark TEXT,
                 thumb_bg TEXT,
@@ -377,13 +442,25 @@ def init_db() -> None:
                 image_filename TEXT,
                 reported_by TEXT,
                 reporter_name TEXT,
-                created_at REAL NOT NULL
+                created_at {real_type} NOT NULL
+            )
+            """
+        )
+
+        # Persistent photo binary store so uploaded images survive Render stateless restarts
+        conn.execute(
+            f"""
+            CREATE TABLE IF NOT EXISTS uploaded_images (
+                filename TEXT PRIMARY KEY,
+                content_type TEXT NOT NULL,
+                image_bytes {blob_type} NOT NULL,
+                created_at {real_type} NOT NULL
             )
             """
         )
 
         conn.execute(
-            """
+            f"""
             CREATE TABLE IF NOT EXISTS users (
                 email TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
@@ -391,43 +468,43 @@ def init_db() -> None:
                 role TEXT NOT NULL DEFAULT 'Student',
                 roll_no TEXT,
                 dept TEXT,
-                created_at REAL NOT NULL
+                created_at {real_type} NOT NULL
             )
             """
         )
 
         # NFR-24 & NFR-28: Persistent system settings
         conn.execute(
-            """
+            f"""
             CREATE TABLE IF NOT EXISTS system_settings (
                 setting_key TEXT PRIMARY KEY,
                 setting_value TEXT NOT NULL,
-                updated_at REAL NOT NULL
+                updated_at {real_type} NOT NULL
             )
             """
         )
 
         # NFR-26: Notification deduplication registry
         conn.execute(
-            """
+            f"""
             CREATE TABLE IF NOT EXISTS sent_notifications (
-                notification_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                notification_id {pk_auto},
                 match_pair_key TEXT UNIQUE NOT NULL,
                 recipient_email TEXT NOT NULL,
                 lost_id TEXT NOT NULL,
                 found_id TEXT NOT NULL,
                 score INTEGER DEFAULT 0,
-                notified_at REAL NOT NULL
+                notified_at {real_type} NOT NULL
             )
             """
         )
 
         # NFR-30: Activity & operator audit trail
         conn.execute(
-            """
+            f"""
             CREATE TABLE IF NOT EXISTS audit_logs (
-                log_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                timestamp REAL NOT NULL,
+                log_id {pk_auto},
+                timestamp {real_type} NOT NULL,
                 actor_email TEXT NOT NULL,
                 actor_role TEXT NOT NULL,
                 action TEXT NOT NULL,
@@ -440,15 +517,17 @@ def init_db() -> None:
         now = time.time()
         conn.execute(
             """
-            INSERT OR IGNORE INTO system_settings (setting_key, setting_value, updated_at)
+            INSERT INTO system_settings (setting_key, setting_value, updated_at)
             VALUES ('min_similarity_percent', ?, ?)
+            ON CONFLICT(setting_key) DO NOTHING
             """,
             (str(DEFAULT_SIMILARITY_PERCENT), now),
         )
         conn.execute(
             """
-            INSERT OR IGNORE INTO system_settings (setting_key, setting_value, updated_at)
+            INSERT INTO system_settings (setting_key, setting_value, updated_at)
             VALUES ('retention_days', ?, ?)
+            ON CONFLICT(setting_key) DO NOTHING
             """,
             (str(DEFAULT_RETENTION_DAYS), now),
         )
@@ -464,7 +543,8 @@ def init_db() -> None:
             (OFFICIAL_OPERATOR_EMAIL,),
         )
 
-        count = conn.execute("SELECT COUNT(*) FROM items").fetchone()[0]
+        count_row = conn.execute("SELECT COUNT(*) AS cnt FROM items").fetchone()
+        count = count_row["cnt"] if count_row else 0
         if count == 0:
             for item in DEFAULT_SEED_ITEMS:
                 conn.execute(
@@ -575,6 +655,7 @@ def cleanup_expired_records(
     cutoff_ts = time.time() - (active_days * 86400.0)
 
     removed_ids: List[str] = []
+    removed_image_names: List[str] = []
     removed_images: int = 0
 
     with _get_conn() as conn:
@@ -587,6 +668,7 @@ def cleanup_expired_records(
             removed_ids.append(row["id"])
             img_fn = row["image_filename"]
             if img_fn:
+                removed_image_names.append(img_fn)
                 img_path = get_upload_path(img_fn)
                 if img_path and os.path.exists(img_path):
                     try:
@@ -595,9 +677,18 @@ def cleanup_expired_records(
                     except OSError:
                         pass
 
+        if removed_image_names:
+            img_placeholders = ",".join(["?"] * len(removed_image_names))
+            cur_img = conn.execute(
+                f"DELETE FROM uploaded_images WHERE filename IN ({img_placeholders})",
+                tuple(removed_image_names),
+            )
+            if cur_img.rowcount and removed_images == 0:
+                removed_images = cur_img.rowcount
+
         if removed_ids:
             placeholders = ",".join(["?"] * len(removed_ids))
-            conn.execute(f"DELETE FROM items WHERE id IN ({placeholders})", removed_ids)
+            conn.execute(f"DELETE FROM items WHERE id IN ({placeholders})", tuple(removed_ids))
             conn.commit()
 
     if removed_ids or actor_email != "system@gla.ac.in":
@@ -640,9 +731,10 @@ def record_notifications(
             score = int(m.get("score") or 0)
             cur = conn.execute(
                 """
-                INSERT OR IGNORE INTO sent_notifications (
+                INSERT INTO sent_notifications (
                     match_pair_key, recipient_email, lost_id, found_id, score, notified_at
                 ) VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(match_pair_key) DO NOTHING
                 """,
                 (pair_key, clean_email, lost_id, found_id, score, now),
             )
@@ -763,6 +855,7 @@ def create_item(
 
     image_filename = None
     metadata_stripped = False
+    now = time.time()
     if image_bytes:
         if len(image_bytes) > MAX_UPLOAD_BYTES:
             raise ValueError("Uploaded image exceeds 10 MB limit.")
@@ -771,12 +864,37 @@ def create_item(
             original_filename=original_filename,
             content_type=content_type,
         )
-        image_filename = f"{safe_id}_{int(time.time() * 1000)}{clean_ext}"
-        dest_path = os.path.join(UPLOADS_DIR, image_filename)
-        with open(dest_path, "wb") as f:
-            f.write(cleaned_bytes)
+        image_filename = f"{safe_id}_{int(now * 1000)}{clean_ext}"
+        ext_ct_map = {
+            ".png": "image/png",
+            ".webp": "image/webp",
+            ".gif": "image/gif",
+            ".jpg": "image/jpeg",
+            ".jpeg": "image/jpeg",
+        }
+        chosen_ct = ext_ct_map.get(clean_ext.lower(), "image/jpeg")
 
-    now = time.time()
+        # Save to local disk (best effort) AND database `uploaded_images` for cloud persistence
+        try:
+            os.makedirs(UPLOADS_DIR, exist_ok=True)
+            dest_path = os.path.join(UPLOADS_DIR, image_filename)
+            with open(dest_path, "wb") as f:
+                f.write(cleaned_bytes)
+        except OSError:
+            pass
+
+        with _get_conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO uploaded_images (filename, content_type, image_bytes, created_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(filename) DO UPDATE SET
+                    content_type = excluded.content_type,
+                    image_bytes = excluded.image_bytes
+                """,
+                (image_filename, chosen_ct, cleaned_bytes, now),
+            )
+            conn.commit()
     conf_val = item_data.get("confidence", 84)
     try:
         conf_int = int(float(conf_val))
@@ -878,6 +996,43 @@ def get_upload_path(filename: str) -> Optional[str]:
         return None
     full_path = os.path.join(UPLOADS_DIR, safe_name)
     return full_path if os.path.isfile(full_path) else None
+
+
+def get_upload_bytes(filename: str) -> Optional[Tuple[bytes, str]]:
+    """
+    Retrieves uploaded photo bytes & MIME type from local disk first or persistent
+    database (`uploaded_images` table on Neon PostgreSQL / SQLite).
+    """
+    safe_name = os.path.basename(filename or "")
+    if not safe_name or safe_name != filename:
+        return None
+
+    lower = safe_name.lower()
+    if lower.endswith(".png"):
+        default_ct = "image/png"
+    elif lower.endswith(".webp"):
+        default_ct = "image/webp"
+    elif lower.endswith(".gif"):
+        default_ct = "image/gif"
+    else:
+        default_ct = "image/jpeg"
+
+    full_path = os.path.join(UPLOADS_DIR, safe_name)
+    if os.path.isfile(full_path):
+        try:
+            with open(full_path, "rb") as f:
+                return f.read(), default_ct
+        except OSError:
+            pass
+
+    with _get_conn() as conn:
+        row = conn.execute(
+            "SELECT image_bytes, content_type FROM uploaded_images WHERE filename = ?",
+            (safe_name,),
+        ).fetchone()
+    if row is None or row["image_bytes"] is None:
+        return None
+    return bytes(row["image_bytes"]), (row["content_type"] or default_ct)
 
 
 def _is_operator_email(email: str) -> bool:

@@ -34,6 +34,7 @@ from text_matching.tfidf_model import CampusTFIDFMatcher
 from text_matching.word2vec_model import CampusWord2Vec
 from text_matching.matcher import TextMatcher
 from storage_db import (
+    OFFICIAL_OPERATOR_EMAIL,
     init_db,
     get_storage_backend,
     list_items,
@@ -647,11 +648,32 @@ async def get_system_settings(request):
     return JSONResponse({"status": "success", "settings": get_settings()})
 
 
+def _is_operator_request(request, data=None):
+    """Verify that the request comes from the authorized Proctor Office Operator."""
+    payload = data if isinstance(data, dict) else {}
+    email = (
+        request.headers.get("x-user-email")
+        or payload.get("actorEmail")
+        or ""
+    ).strip().lower()
+    role = (
+        request.headers.get("x-user-role")
+        or payload.get("actorRole")
+        or ""
+    ).strip().lower()
+    return (
+        email == OFFICIAL_OPERATOR_EMAIL.lower()
+        and role in ("proctor office operator", "operator", "admin")
+    )
+
+
 async def put_system_settings(request):
     """NFR-24 & NFR-28 & NFR-30: Updates similarity threshold / retention days and logs activity."""
     global matcher
     try:
         data = await request.json()
+        if not _is_operator_request(request, data):
+            return JSONResponse({"error": "Operator access required"}, status_code=403)
         min_sim = data.get("minSimilarityPercent")
         ret_days = data.get("retentionDays")
         actor_email = request.headers.get("x-user-email") or data.get("actorEmail") or "operator@gla.ac.in"
@@ -678,6 +700,8 @@ async def admin_cleanup(request):
             body = await request.json()
         except Exception:
             pass
+        if not _is_operator_request(request, body):
+            return JSONResponse({"error": "Operator access required"}, status_code=403)
         ret_days = body.get("retentionDays")
         actor_email = request.headers.get("x-user-email") or body.get("actorEmail") or "operator@gla.ac.in"
         actor_role = request.headers.get("x-user-role") or body.get("actorRole") or "Proctor Office Operator"
@@ -710,7 +734,12 @@ async def get_notifications(request):
 
 
 async def get_audit_logs_endpoint(request):
-    """NFR-30: Lists activity & operator audit logs."""
+    """NFR-30: Lists activity & operator audit logs (Proctor Office Operator only)."""
+    if not _is_operator_request(request):
+        return JSONResponse(
+            {"error": "Operator access required to view audit logs."},
+            status_code=403,
+        )
     limit = int(request.query_params.get("limit", 50))
     return JSONResponse({"status": "success", "logs": list_audit_logs(limit=limit)})
 

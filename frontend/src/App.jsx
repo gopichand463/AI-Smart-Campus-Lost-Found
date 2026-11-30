@@ -1279,19 +1279,37 @@ function App() {
   }, [refreshItemsFromServer]);
 
   const fetchAuditLogs = useCallback(async () => {
+    if (!isOperator) {
+      setAuditLogs([]);
+      return;
+    }
     setLoadingAuditLogs(true);
     try {
-      const res = await fetch(`${API_BASE}/api/audit-logs?limit=30`);
+      const res = await fetch(`${API_BASE}/api/audit-logs?limit=30`, {
+        headers: {
+          'X-User-Email': currentUser?.email || '',
+          'X-User-Role': currentUser?.role || '',
+        },
+      });
       if (res.ok) {
         const data = await res.json();
         setAuditLogs(data.logs || []);
+      } else if (res.status === 403) {
+        setAuditLogs([]);
       }
     } catch (e) {
       // Ignore if backend unavailable
     } finally {
       setLoadingAuditLogs(false);
     }
-  }, []);
+  }, [isOperator, currentUser]);
+
+  useEffect(() => {
+    if (!isOperator) {
+      setShowOperatorControls(false);
+      setAuditLogs([]);
+    }
+  }, [isOperator]);
 
   const updateThresholdSetting = async (newPercent) => {
     const clamped = Math.max(30, Math.min(95, Number(newPercent) || 65));
@@ -2348,6 +2366,8 @@ function App() {
                 <button
                   onClick={() => {
                     setCurrentUser(null);
+                    setShowOperatorControls(false);
+                    setAuditLogs([]);
                     localStorage.removeItem('findly_user');
                     sessionStorage.removeItem('findly_active_tab');
                     localStorage.removeItem('findly_active_tab');

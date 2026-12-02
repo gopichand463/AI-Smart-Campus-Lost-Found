@@ -9,6 +9,7 @@ Provides real-time endpoints for:
 """
 
 import os
+import gc
 import sys
 import time
 import glob
@@ -28,7 +29,6 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
-from image_matching.embedder import ImageEmbeddingExtractor
 from image_matching.matcher import ImageMatcher
 from text_matching.tfidf_model import CampusTFIDFMatcher
 from text_matching.word2vec_model import CampusWord2Vec
@@ -98,18 +98,21 @@ def load_resources():
     # 1. Vision Engine (optional DISABLE_VISION_MODEL=1 for ultra-low-memory free cloud instances)
     disable_vision = os.environ.get("DISABLE_VISION_MODEL", "").strip().lower() in ("1", "true", "yes")
     if disable_vision:
-        print("[INFO] DISABLE_VISION_MODEL=1 enabled; skipping MobileNetV2 weights to conserve RAM. NLP fallback active.")
+        print("[INFO] DISABLE_VISION_MODEL=1 enabled; skipping PyTorch/MobileNetV2 weights to conserve RAM. NLP fallback active.")
         extractor = None
     else:
         print("[*] Initializing MobileNetV2 Feature Extractor...")
         try:
+            import torch
+            torch.set_num_threads(1)
+            from image_matching.embedder import ImageEmbeddingExtractor
             extractor = ImageEmbeddingExtractor(model_name="mobilenet_v2")
         except Exception as vision_err:
             print(f"[WARN] MobileNetV2 unavailable ({vision_err}). NLP Text fallback remains active.")
             extractor = None
     matcher = ImageMatcher(threshold=active_settings["minSimilarityCosine"])
 
-    if os.path.exists(INDEX_PATH):
+    if not disable_vision and os.path.exists(INDEX_PATH):
         print(f"[*] Loading visual catalog index: {os.path.basename(INDEX_PATH)}")
         data = np.load(INDEX_PATH)
         candidate_matrix = data["embeddings"]
@@ -125,7 +128,7 @@ def load_resources():
             for fn, cat in zip(filenames, categories)
         ]
         print(f"[OK] Successfully loaded {len(candidate_metadata):,} image catalog items into vector memory.")
-    else:
+    elif not disable_vision:
         print("[WARN] No catalog_index.npz found. Run index_catalog.py.")
 
     # 2. NLP Text Engine
@@ -147,6 +150,14 @@ def load_resources():
         print(f"[OK] Loaded {len(text_catalog_metadata):,} text found item descriptions for semantic search.")
     else:
         print("[WARN] NLP models not found. Run `python ml-service/train_text_models.py`.")
+
+    # Warm recovery classifier once in memory so /api/predict-status doesn't unpickle on every request
+    try:
+        from predict_recovery import _get_recovery_pipeline
+        _get_recovery_pipeline()
+    except Exception:
+        pass
+    gc.collect()
 
 
 async def root_index(request):
@@ -310,22 +321,24 @@ async def match_image(request):
         if len(image_bytes) == 0:
             return _run_text_fallback("Empty image payload")
 
-        # 1. Extract embedding from uploaded image bytes
-        t0 = time.time()
-        query_vec = extractor.extract(image_bytes)
-        embed_time_ms = round((time.time() - t0) * 1000, 2)
+        # 1. Extract embedding from uploaded image bytes & search in worker thread (never block event loop)
+        def _run_vision_match():
+            t0 = time.time()
+            query_vec = extractor.extract(image_bytes)
+            embed_ms = round((time.time() - t0) * 1000, 2)
+            t_search = time.time()
+            top_m = matcher.find_top_matches_matrix(
+                query_embedding=query_vec,
+                candidate_matrix=candidate_matrix,
+                candidate_metadata=candidate_metadata,
+                top_k=top_k,
+                threshold=threshold,
+                filter_category=category,
+            )
+            search_ms = round((time.time() - t_search) * 1000, 2)
+            return top_m, embed_ms, search_ms
 
-        # 2. Vectorized Cosine Similarity Search
-        t_search = time.time()
-        matches = matcher.find_top_matches_matrix(
-            query_embedding=query_vec,
-            candidate_matrix=candidate_matrix,
-            candidate_metadata=candidate_metadata,
-            top_k=top_k,
-            threshold=threshold,
-            filter_category=category
-        )
-        search_time_ms = round((time.time() - t_search) * 1000, 2)
+        matches, embed_time_ms, search_time_ms = await asyncio.to_thread(_run_vision_match)
 
         # Add image URLs to each match
         base_url = str(request.base_url).rstrip("/")
@@ -366,33 +379,38 @@ async def compare_item_photos(request):
     try:
         data = await request.json()
         pairs = data.get("pairs") or []
-        scores = {}
+        def _run_compare_pairs():
+            out_scores = {}
 
-        def _get_vec(photo_ref: str):
-            if not photo_ref or "/api/uploads/" not in str(photo_ref):
-                return None
-            fn = os.path.basename(str(photo_ref).split("?")[0])
-            if fn in _uploaded_photo_vec_cache:
-                return _uploaded_photo_vec_cache[fn]
-            upload_data = get_upload_bytes(fn)
-            if not upload_data:
-                return None
-            raw_bytes, _ = upload_data
-            vec = extractor.extract(raw_bytes)
-            if vec is not None:
-                _uploaded_photo_vec_cache[fn] = vec
-            return vec
+            def _get_vec(photo_ref: str):
+                if not photo_ref or "/api/uploads/" not in str(photo_ref):
+                    return None
+                fn = os.path.basename(str(photo_ref).split("?")[0])
+                if fn in _uploaded_photo_vec_cache:
+                    return _uploaded_photo_vec_cache[fn]
+                upload_data = get_upload_bytes(fn)
+                if not upload_data:
+                    return None
+                raw_bytes, _ = upload_data
+                vec = extractor.extract(raw_bytes)
+                if vec is not None:
+                    if len(_uploaded_photo_vec_cache) > 128:
+                        _uploaded_photo_vec_cache.clear()
+                    _uploaded_photo_vec_cache[fn] = vec
+                return vec
 
-        for pair in pairs[:30]:
-            pair_key = str(pair.get("pairKey") or "")
-            if not pair_key:
-                continue
-            va = _get_vec(pair.get("photoA"))
-            vb = _get_vec(pair.get("photoB"))
-            if va is not None and vb is not None:
-                cos = float(np.dot(va, vb))
-                scores[pair_key] = round(max(0.0, min(1.0, cos)) * 100.0, 1)
+            for pair in pairs[:30]:
+                pair_key = str(pair.get("pairKey") or "")
+                if not pair_key:
+                    continue
+                va = _get_vec(pair.get("photoA"))
+                vb = _get_vec(pair.get("photoB"))
+                if va is not None and vb is not None:
+                    cos = float(np.dot(va, vb))
+                    out_scores[pair_key] = round(max(0.0, min(1.0, cos)) * 100.0, 1)
+            return out_scores
 
+        scores = await asyncio.to_thread(_run_compare_pairs)
         return JSONResponse({"status": "success", "scores": scores})
     except Exception as e:
         return JSONResponse({"error": str(e), "scores": {}}, status_code=500)
@@ -457,7 +475,7 @@ async def predict_status(request):
             item_data = dict(request.query_params)
 
         from predict_recovery import predict_item_recovery
-        pred_result = predict_item_recovery(item_data)
+        pred_result = await asyncio.to_thread(predict_item_recovery, item_data)
 
         if pred_result is None:
             return JSONResponse({"error": "Model artifact not available."}, status_code=500)

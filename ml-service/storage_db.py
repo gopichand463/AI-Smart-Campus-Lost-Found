@@ -1059,7 +1059,15 @@ def get_upload_bytes(filename: str) -> Optional[Tuple[bytes, str]]:
         ).fetchone()
     if row is None or row["image_bytes"] is None:
         return None
-    return bytes(row["image_bytes"]), (row["content_type"] or default_ct)
+    raw_bytes = bytes(row["image_bytes"])
+    # Write-through cache to local disk so repeated image reads don't reopen Neon TLS connections
+    try:
+        os.makedirs(UPLOADS_DIR, exist_ok=True)
+        with open(full_path, "wb") as f:
+            f.write(raw_bytes)
+    except OSError:
+        pass
+    return raw_bytes, (row["content_type"] or default_ct)
 
 
 def _is_operator_email(email: str) -> bool:

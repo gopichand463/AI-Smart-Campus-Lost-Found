@@ -9,25 +9,28 @@ Computes semantic document embeddings via mean-pooling for similarity retrieval.
 import os
 import json
 import numpy as np
-import torch
-import torch.nn as nn
 from typing import List, Dict, Tuple, Optional
 from text_matching.preprocessor import tokenize_text
 
 
-class CBOWModel(nn.Module):
-    """Continuous Bag of Words (CBOW) Neural Network Architecture."""
-    def __init__(self, vocab_size: int, embedding_dim: int):
-        super(CBOWModel, self).__init__()
-        self.embeddings = nn.Embedding(vocab_size, embedding_dim)
-        self.linear = nn.Linear(embedding_dim, vocab_size)
+def _build_cbow_model(vocab_size: int, embedding_dim: int):
+    """Builds the PyTorch CBOW neural network lazily only when training or loading .pt files."""
+    import torch
+    import torch.nn as nn
 
-    def forward(self, inputs):
-        # inputs shape: (batch_size, context_size * 2)
-        embeds = self.embeddings(inputs)  # (batch_size, context, emb_dim)
-        context_mean = torch.mean(embeds, dim=1)  # (batch_size, emb_dim)
-        out = self.linear(context_mean)  # (batch_size, vocab_size)
-        return out
+    class CBOWModel(nn.Module):
+        """Continuous Bag of Words (CBOW) Neural Network Architecture."""
+        def __init__(self, v_size: int, e_dim: int):
+            super(CBOWModel, self).__init__()
+            self.embeddings = nn.Embedding(v_size, e_dim)
+            self.linear = nn.Linear(e_dim, v_size)
+
+        def forward(self, inputs):
+            embeds = self.embeddings(inputs)
+            context_mean = torch.mean(embeds, dim=1)
+            return self.linear(context_mean)
+
+    return CBOWModel(vocab_size, embedding_dim)
 
 
 class CampusWord2Vec:
@@ -39,6 +42,7 @@ class CampusWord2Vec:
         self.ix_to_word = {}
         self.vocab_size = 0
         self.model = None
+        self.embedding_matrix: Optional[np.ndarray] = None
 
     def build_vocab(self, corpus_sentences: List[str]):
         """Builds word vocabulary with min_count threshold."""
@@ -84,13 +88,16 @@ class CampusWord2Vec:
 
     def train(self, sentences: List[str], epochs: int = 5, batch_size: int = 256, lr: float = 0.01):
         """Trains the CBOW neural network from scratch."""
+        import torch
+        import torch.nn as nn
+
         if not self.word_to_ix:
             self.build_vocab(sentences)
 
         training_pairs = self.create_cbow_dataset(sentences)
         print(f"[*] Generated {len(training_pairs):,} CBOW training pairs. Starting neural training...")
 
-        self.model = CBOWModel(self.vocab_size, self.embedding_dim)
+        self.model = _build_cbow_model(self.vocab_size, self.embedding_dim)
         loss_fn = nn.CrossEntropyLoss()
         optimizer = torch.optim.Adam(self.model.parameters(), lr=lr)
 
@@ -116,12 +123,17 @@ class CampusWord2Vec:
             print(f"  Epoch [{epoch}/{epochs}] - Loss: {avg_loss:.4f}")
 
         print("[OK] Custom Word2Vec neural training complete!")
+        with torch.no_grad():
+            self.embedding_matrix = self.model.embeddings.weight.detach().cpu().numpy().astype(np.float32)
 
     def get_word_vector(self, word: str) -> np.ndarray:
         """Returns the embedding vector for a given word."""
+        idx = self.word_to_ix.get(word, 0)
+        if self.embedding_matrix is not None:
+            return self.embedding_matrix[idx]
         if self.model is None:
             raise RuntimeError("Model is not trained yet.")
-        idx = self.word_to_ix.get(word, 0)
+        import torch
         with torch.no_grad():
             vec = self.model.embeddings(torch.tensor([idx])).squeeze().numpy()
         return vec
@@ -142,9 +154,12 @@ class CampusWord2Vec:
         return mean_vec.astype(np.float32)
 
     def save(self, model_dir: str):
-        """Saves model weights and vocabulary dictionary."""
+        """Saves model weights (PyTorch + lightweight NumPy inference matrix) and vocabulary dictionary."""
+        import torch
         os.makedirs(model_dir, exist_ok=True)
         torch.save(self.model.state_dict(), os.path.join(model_dir, "word2vec_weights.pt"))
+        if self.embedding_matrix is not None:
+            np.save(os.path.join(model_dir, "embeddings.npy"), self.embedding_matrix)
         with open(os.path.join(model_dir, "vocab.json"), "w", encoding="utf-8") as f:
             json.dump({
                 "word_to_ix": self.word_to_ix,
@@ -154,7 +169,7 @@ class CampusWord2Vec:
         print(f"[OK] Saved custom neural embeddings to: {model_dir}")
 
     def load(self, model_dir: str):
-        """Loads model weights and vocabulary dictionary."""
+        """Loads model weights and vocabulary dictionary (prefers NumPy matrix to save ~200MB RAM)."""
         with open(os.path.join(model_dir, "vocab.json"), "r", encoding="utf-8") as f:
             data = json.load(f)
             self.word_to_ix = data["word_to_ix"]
@@ -163,10 +178,20 @@ class CampusWord2Vec:
             self.context_size = data["context_size"]
             self.vocab_size = len(self.word_to_ix)
 
-        self.model = CBOWModel(self.vocab_size, self.embedding_dim)
+        npy_path = os.path.join(model_dir, "embeddings.npy")
+        if os.path.exists(npy_path):
+            self.embedding_matrix = np.load(npy_path).astype(np.float32)
+            self.model = None
+            print(f"[OK] Loaded custom neural embeddings (NumPy fast mode) from: {model_dir}")
+            return self
+
+        import torch
+        self.model = _build_cbow_model(self.vocab_size, self.embedding_dim)
         weights_path = os.path.join(model_dir, "word2vec_weights.pt")
         self.model.load_state_dict(torch.load(weights_path, map_location="cpu"))
         self.model.eval()
+        with torch.no_grad():
+            self.embedding_matrix = self.model.embeddings.weight.detach().cpu().numpy().astype(np.float32)
         print(f"[OK] Loaded custom neural embeddings from: {model_dir}")
         return self
 

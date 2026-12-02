@@ -556,11 +556,16 @@ export function computeItemSimilarity(itemA, itemB, minThreshold = 65, visualCos
   let finalScore = textScore;
 
   if (hasRealPhotos && visualCosinePct !== null && Number.isFinite(visualCosinePct)) {
-    finalScore = Math.round((0.55 * textScore) + (0.45 * visualCosinePct));
-    if (visualCosinePct < 35) {
-      finalScore = Math.max(0, finalScore - 10);
+    if (visualCosinePct >= 55) {
+      // Visual confirmation boosts or reinforces semantic score
+      finalScore = Math.max(textScore, Math.round((0.50 * textScore) + (0.50 * visualCosinePct)));
+    } else if (visualCosinePct >= 30 || textScore >= 80) {
+      // Different camera angles/backgrounds shouldn't drop confirmed brand/title matches below threshold
+      finalScore = Math.round((0.82 * textScore) + (0.18 * visualCosinePct));
+    } else {
+      finalScore = Math.max(0, Math.round((0.65 * textScore) + (0.35 * visualCosinePct)) - 8);
     }
-    reasons.unshift(`MobileNetV2 photo cosine similarity: ${Math.round(visualCosinePct)}%`);
+    reasons.unshift(`Visual photo similarity: ${Math.round(visualCosinePct)}%`);
   }
 
   finalScore = Math.min(99, Math.max(0, finalScore));
@@ -1258,7 +1263,11 @@ function App() {
       if (settingsRes.ok) {
         const sData = await settingsRes.json();
         if (sData?.settings) {
-          setSimilarityThreshold(sData.settings.minSimilarityPercent || 65);
+          const srvSim = sData.settings.minSimilarityPercent || 65;
+          setSimilarityThreshold(srvSim);
+          try {
+            localStorage.setItem('findly_similarity_threshold', String(srvSim));
+          } catch (e) {}
           setRetentionDays(sData.settings.retentionDays || 90);
         }
       }
@@ -1835,6 +1844,13 @@ function App() {
     const pairsToFetch = [];
     lostWithPhotos.forEach((l) => {
       foundWithPhotos.forEach((f) => {
+        // Only send entity/category-compatible pairs to vision endpoint (avoids saturating CPU/RAM with unrelated photos)
+        const eA = detectItemEntity(l);
+        const eB = detectItemEntity(f);
+        if (eA !== 'generic' && eB !== 'generic' && eA !== eB) return;
+        const textCheck = computeItemSimilarity(l, f, 30, null);
+        if (textCheck.score === 0) return;
+
         const pk = `${l.id}__${f.id}`;
         if (visualPairScores[pk] === undefined) {
           pairsToFetch.push({

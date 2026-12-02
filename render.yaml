@@ -13,4 +13,8 @@ services:
       - key: PYTHON_VERSION
         value: 3.12.8
       - key: DISABLE_VISION_MODEL
-        value: "0"
+        value: "1"
+      - key: OMP_NUM_THREADS
+        value: "1"
+      - key: MKL_NUM_THREADS
+        value: "1"

@@ -12,10 +12,28 @@ campus dataset benchmarks (120,000 records) to predict:
 
 import os
 import sys
+import threading
 import datetime
 import joblib
 import pandas as pd
 import numpy as np
+
+_PIPELINE_LOCK = threading.Lock()
+_CACHED_PIPELINE = None
+
+
+def _get_recovery_pipeline():
+    """Loads best_recovery_model.joblib once and caches it in memory across requests."""
+    global _CACHED_PIPELINE
+    if _CACHED_PIPELINE is not None:
+        return _CACHED_PIPELINE
+    model_path = os.path.join(BASE_DIR, "models", "best_recovery_model.joblib")
+    if not os.path.exists(model_path):
+        return None
+    with _PIPELINE_LOCK:
+        if _CACHED_PIPELINE is None:
+            _CACHED_PIPELINE = joblib.load(model_path)
+    return _CACHED_PIPELINE
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 if BASE_DIR not in sys.path:
@@ -79,18 +97,16 @@ def sanitize_input(item_dict: dict) -> dict:
 
 
 def predict_item_recovery(item_dict: dict):
-    model_path = os.path.join(BASE_DIR, "models", "best_recovery_model.joblib")
-
     sanitized = sanitize_input(item_dict)
 
-    # 1. Supervised Random Forest Inference
+    # 1. Supervised Random Forest Inference (using cached in-memory pipeline)
     pred_class = "Recovered"
     confidence = 84.0
     prob_dict = {"Pending": 14.0, "Recovered": 84.0, "Closed": 2.0}
 
-    if os.path.exists(model_path):
+    pipeline = _get_recovery_pipeline()
+    if pipeline is not None:
         try:
-            pipeline = joblib.load(model_path)
             df_raw = pd.DataFrame([sanitized])
             df_clean = clean_dataframe(df_raw)
             classes = pipeline.named_steps["classifier"].classes_
@@ -98,7 +114,7 @@ def predict_item_recovery(item_dict: dict):
             prob_dict = {cls: round(float(prob) * 100, 2) for cls, prob in zip(classes, probs)}
             pred_class = pipeline.predict(df_clean)[0]
             confidence = prob_dict.get(pred_class, 82.0)
-        except Exception as e:
+        except Exception:
             pass
 
     # 2. Historical Campus Turnaround & "Average Found Time" Model
